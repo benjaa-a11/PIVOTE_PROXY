@@ -81,6 +81,7 @@ service cloud.firestore {
 
 | Método | Ruta | Descripción |
 |---|---|---|
+| `GET` | `/admin` | Panel de administración web (crea canales, prueba vivos y genera URLs automáticas bajo tu dominio) |
 | `GET` | `/proxy/:channel` | Devuelve el playlist HLS maestro reescrito (`.m3u8`) listo para reproducir |
 | `GET` | `/proxy/:channel/master.m3u8` | Alias con extensión `.m3u8` para players estrictos (ExoPlayer / iOS AVPlayer) |
 | `GET` | `/proxy/:channel?mode=json` | Devuelve metadata del canal, `videoId`, `title` y `proxyUrl` |

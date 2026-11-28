@@ -13,6 +13,7 @@ import { extractYouTubeLiveStream, YouTubeExtractionError } from './services/you
 import type { ChannelRecord, Env, ExtractedStream, UpsertChannelInput } from './types';
 import { timingSafeCompare } from './utils/crypto';
 import { logger } from './utils/logger';
+import { renderAdminHtml } from './ui/adminHtml';
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -97,12 +98,44 @@ app.get('/', (c) => {
     service: 'pivote-proxy',
     status: 'ok',
     endpoints: {
+      admin: '/admin',
       proxy: '/proxy/:channel',
       proxyM3u8: '/proxy/:channel/master.m3u8',
       hlsSegment: '/hls?u=...&s=...',
       channels: '/api/channels',
       health: '/health',
     },
+  });
+});
+
+app.get('/admin', (c) => {
+  return c.html(renderAdminHtml(), 200, {
+    'Cache-Control': 'no-store',
+  });
+});
+
+app.get('/api/admin/verify', async (c) => {
+  if (!(await requireAdmin(c.req.header('Authorization'), c.env))) {
+    return c.json({ ok: false, error: 'Unauthorized' }, 401);
+  }
+  return c.json({ ok: true });
+});
+
+app.post('/api/admin/test-extract', async (c) => {
+  if (!(await requireAdmin(c.req.header('Authorization'), c.env))) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+  const body = await c.req.json<{ youtubeUrl?: string }>();
+  if (!body.youtubeUrl) {
+    return c.json({ error: '"youtubeUrl" is required' }, 400);
+  }
+  const stream = await extractYouTubeLiveStream(body.youtubeUrl);
+  return c.json({
+    videoId: stream.videoId,
+    title: stream.title,
+    author: stream.author,
+    isLive: stream.isLive,
+    extractor: stream.extractor,
   });
 });
 
