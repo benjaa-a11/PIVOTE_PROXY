@@ -9,6 +9,7 @@ export interface Env {
   ADMIN_TOKEN?: string;
   PROXY_SIGNING_SECRET?: string;
   FIREBASE_SERVICE_ACCOUNT_JSON?: string;
+  YOUTUBE_COOKIES?: string;
 }
 
 export interface ChannelRecord {

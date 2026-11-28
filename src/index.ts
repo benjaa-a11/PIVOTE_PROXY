@@ -69,7 +69,7 @@ async function resolveStreamWithCache(
     }
   }
 
-  const stream = await extractYouTubeLiveStream(channel.youtubeUrl);
+  const stream = await extractYouTubeLiveStream(channel.youtubeUrl, env);
   const configuredTtl = Number(env.STREAM_CACHE_TTL_SECONDS ?? '180');
   const remainingSec = Math.max(30, Math.floor((stream.expiresAt - Date.now()) / 1000));
   const ttl = Math.min(configuredTtl, remainingSec);
@@ -129,7 +129,7 @@ app.post('/api/admin/test-extract', async (c) => {
   if (!body.youtubeUrl) {
     return c.json({ error: '"youtubeUrl" is required' }, 400);
   }
-  const stream = await extractYouTubeLiveStream(body.youtubeUrl);
+  const stream = await extractYouTubeLiveStream(body.youtubeUrl, c.env);
   return c.json({
     videoId: stream.videoId,
     title: stream.title,

@@ -25,7 +25,8 @@
     "STREAM_CACHE_TTL_SECONDS": "180"
   }
   // Secrets (configure via: npx wrangler secret put <NAME>):
-  // - ADMIN_TOKEN: Bearer token for POST/PUT/DELETE /api/channels
+  // - ADMIN_TOKEN: Bearer token for /admin and POST/PUT/DELETE /api/channels
   // - PROXY_SIGNING_SECRET: HMAC-SHA256 secret to sign /hls segment URLs
-  // - FIREBASE_SERVICE_ACCOUNT_JSON: (Optional) Service Account JSON for authenticated Firestore writes
+  // - FIREBASE_SERVICE_ACCOUNT_JSON: Service Account JSON for authenticated Firestore writes
+  // - YOUTUBE_COOKIES: (Optional) Cookie header string if Cloudflare IP hits YouTube botwall
 }

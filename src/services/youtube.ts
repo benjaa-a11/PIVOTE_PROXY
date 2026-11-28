@@ -1,4 +1,4 @@
-import type { ExtractedStream } from '../types';
+import type { Env, ExtractedStream } from '../types';
 import { logger } from '../utils/logger';
 
 const DESKTOP_UA =
@@ -171,13 +171,37 @@ function validateAndNormalizeYoutubeUrl(youtubeUrl: string): string {
   return parsed.toString();
 }
 
+function extractVisitorData(html: string): string | undefined {
+  const match = html.match(/"visitorData":"([^"]+)"/);
+  return match?.[1];
+}
+
+function buildCookieHeader(env?: Env): string {
+  if (env?.YOUTUBE_COOKIES && env.YOUTUBE_COOKIES.trim()) {
+    return `${YOUTUBE_CONSENT_COOKIE}; ${env.YOUTUBE_COOKIES.trim()}`;
+  }
+  return YOUTUBE_CONSENT_COOKIE;
+}
+
 interface InnertubeClientProfile {
   name: string;
   userAgent: string;
   client: Record<string, unknown>;
+  thirdParty?: { embedUrl: string };
 }
 
 const INNERTUBE_PROFILES: InnertubeClientProfile[] = [
+  {
+    name: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+    userAgent: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+    client: {
+      clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+      clientVersion: '2.0',
+      hl: 'es',
+      gl: 'AR',
+    },
+    thirdParty: { embedUrl: 'https://www.youtube.com/' },
+  },
   {
     name: 'IOS',
     userAgent: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3 like Mac OS X)',
@@ -191,6 +215,17 @@ const INNERTUBE_PROFILES: InnertubeClientProfile[] = [
       hl: 'es',
       gl: 'AR',
     },
+  },
+  {
+    name: 'WEB_EMBEDDED_PLAYER',
+    userAgent: DESKTOP_UA,
+    client: {
+      clientName: 'WEB_EMBEDDED_PLAYER',
+      clientVersion: '1.20250312.01.00',
+      hl: 'es',
+      gl: 'AR',
+    },
+    thirdParty: { embedUrl: 'https://www.youtube.com/' },
   },
   {
     name: 'ANDROID_VR',
@@ -232,21 +267,39 @@ const INNERTUBE_PROFILES: InnertubeClientProfile[] = [
 
 async function queryInnertubePlayer(
   videoId: string,
-  profile: InnertubeClientProfile
+  profile: InnertubeClientProfile,
+  visitorData?: string,
+  env?: Env
 ): Promise<PlayerResponse | null> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'User-Agent': profile.userAgent,
+    Origin: 'https://www.youtube.com',
+    Referer: `https://www.youtube.com/watch?v=${videoId}`,
+  };
+
+  if (visitorData) {
+    headers['X-Goog-Visitor-Id'] = visitorData;
+  }
+  if (env?.YOUTUBE_COOKIES) {
+    headers['Cookie'] = buildCookieHeader(env);
+  }
+
+  const clientContext = visitorData
+    ? { ...profile.client, visitorData }
+    : profile.client;
+
+  const context: Record<string, unknown> = { client: clientContext };
+  if (profile.thirdParty) {
+    context.thirdParty = profile.thirdParty;
+  }
+
   const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'User-Agent': profile.userAgent,
-      Origin: 'https://www.youtube.com',
-      Referer: `https://www.youtube.com/watch?v=${videoId}`,
-    },
+    headers,
     body: JSON.stringify({
       videoId,
-      context: {
-        client: profile.client,
-      },
+      context,
       contentCheckOk: true,
       racyCheckOk: true,
     }),
@@ -287,13 +340,15 @@ function buildExtractedStream(
  * Resolves a YouTube live channel URL (e.g., https://www.youtube.com/@luzutv/live)
  * or watch URL into an active HLS manifest URL using a multi-client fallback chain.
  */
-export async function extractYouTubeLiveStream(youtubeUrl: string): Promise<ExtractedStream> {
+export async function extractYouTubeLiveStream(youtubeUrl: string, env?: Env): Promise<ExtractedStream> {
   const targetUrl = validateAndNormalizeYoutubeUrl(youtubeUrl);
   let videoId = extractDirectVideoId(targetUrl);
   let htmlPlayer: PlayerResponse | null = null;
+  let visitorData: string | undefined;
+  const cookieHeader = buildCookieHeader(env);
 
   // Step 1: If we don't have a direct videoId (e.g. /@luzutv/live), fetch the page
-  // to resolve the active live broadcast and inspect ytInitialPlayerResponse.
+  // to resolve the active live broadcast, visitorData, and inspect ytInitialPlayerResponse.
   if (!videoId) {
     const pageRes = await fetch(targetUrl, {
       method: 'GET',
@@ -301,7 +356,7 @@ export async function extractYouTubeLiveStream(youtubeUrl: string): Promise<Extr
       headers: {
         'User-Agent': DESKTOP_UA,
         'Accept-Language': 'es-419,es;q=0.9,en;q=0.8',
-        Cookie: YOUTUBE_CONSENT_COOKIE,
+        Cookie: cookieHeader,
       },
     });
 
@@ -315,6 +370,7 @@ export async function extractYouTubeLiveStream(youtubeUrl: string): Promise<Extr
 
     const html = await pageRes.text();
     videoId = extractCanonicalVideoId(html, pageRes.url);
+    visitorData = extractVisitorData(html);
     htmlPlayer = parsePlayerResponseFromHtml(html);
 
     if (htmlPlayer) {
@@ -342,13 +398,13 @@ export async function extractYouTubeLiveStream(youtubeUrl: string): Promise<Extr
     );
   }
 
-  // Step 2: Query Innertube player API across multiple client profiles (IOS first for native HLS)
+  // Step 2: Query Innertube player API across multiple client profiles (with visitorData + cookies)
   let lastStatus: string | undefined;
   let lastReason: string | undefined;
 
   for (const profile of INNERTUBE_PROFILES) {
     try {
-      const player = await queryInnertubePlayer(videoId, profile);
+      const player = await queryInnertubePlayer(videoId, profile, visitorData, env);
       if (!player) continue;
 
       const extracted = buildExtractedStream(player, videoId, `innertube:${profile.name}`);
@@ -382,23 +438,30 @@ export async function extractYouTubeLiveStream(youtubeUrl: string): Promise<Extr
     }
   }
 
-  // Step 3: Final fallback — fetch /watch?v=VIDEO_ID HTML if we started with a direct videoId
-  if (!htmlPlayer) {
-    const watchRes = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
+  // Step 3: Fallback to /embed/ and /watch?v= HTML pages
+  const htmlFallbacks = [
+    { name: 'html:embed-fallback', url: `https://www.youtube.com/embed/${videoId}` },
+    ...(!htmlPlayer
+      ? [{ name: 'html:watch-fallback', url: `https://www.youtube.com/watch?v=${videoId}` }]
+      : []),
+  ];
+
+  for (const fb of htmlFallbacks) {
+    const fbRes = await fetch(fb.url, {
       headers: {
         'User-Agent': DESKTOP_UA,
         'Accept-Language': 'es-419,es;q=0.9,en;q=0.8',
-        Cookie: YOUTUBE_CONSENT_COOKIE,
+        Cookie: cookieHeader,
       },
     });
-    if (watchRes.ok) {
-      const html = await watchRes.text();
-      const watchPlayer = parsePlayerResponseFromHtml(html);
-      if (watchPlayer) {
-        const extracted = buildExtractedStream(watchPlayer, videoId, 'html:watch-fallback');
+    if (fbRes.ok) {
+      const html = await fbRes.text();
+      const fbPlayer = parsePlayerResponseFromHtml(html);
+      if (fbPlayer) {
+        const extracted = buildExtractedStream(fbPlayer, videoId, fb.name);
         if (extracted) return extracted;
-        lastStatus = watchPlayer.playabilityStatus?.status ?? lastStatus;
-        lastReason = watchPlayer.playabilityStatus?.reason ?? lastReason;
+        lastStatus = fbPlayer.playabilityStatus?.status ?? lastStatus;
+        lastReason = fbPlayer.playabilityStatus?.reason ?? lastReason;
       }
     }
   }
