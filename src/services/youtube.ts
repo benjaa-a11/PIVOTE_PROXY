@@ -218,9 +218,33 @@ function extractVisitorData(html: string): string | undefined {
   return match?.[1];
 }
 
+function parseCookieInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+
+  // Support Netscape cookies.txt format (tab-separated lines)
+  if (trimmed.includes('\t')) {
+    const pairs: string[] = [];
+    for (const line of trimmed.split(/\r?\n/)) {
+      const l = line.trim();
+      if (!l || l.startsWith('#')) continue;
+      const parts = l.split('\t');
+      if (parts.length >= 7 && parts[5] && parts[6] !== undefined) {
+        pairs.push(`${parts[5]}=${parts[6]}`);
+      }
+    }
+    if (pairs.length > 0) {
+      return pairs.join('; ');
+    }
+  }
+
+  return trimmed;
+}
+
 function buildCookieHeader(env?: Env): string {
-  if (env?.YOUTUBE_COOKIES && env.YOUTUBE_COOKIES.trim()) {
-    return `${YOUTUBE_CONSENT_COOKIE}; ${env.YOUTUBE_COOKIES.trim()}`;
+  const parsed = env?.YOUTUBE_COOKIES ? parseCookieInput(env.YOUTUBE_COOKIES) : '';
+  if (parsed) {
+    return `${YOUTUBE_CONSENT_COOKIE}; ${parsed}`;
   }
   return YOUTUBE_CONSENT_COOKIE;
 }
@@ -317,14 +341,14 @@ async function queryInnertubePlayer(
     'Content-Type': 'application/json',
     'User-Agent': profile.userAgent,
     Origin: 'https://www.youtube.com',
-    Referer: `https://www.youtube.com/watch?v=${videoId}`,
+    Referer: profile.thirdParty
+      ? `https://www.youtube.com/embed/${videoId}`
+      : `https://www.youtube.com/watch?v=${videoId}`,
+    Cookie: buildCookieHeader(env),
   };
 
   if (visitorData) {
     headers['X-Goog-Visitor-Id'] = visitorData;
-  }
-  if (env?.YOUTUBE_COOKIES) {
-    headers['Cookie'] = buildCookieHeader(env);
   }
 
   const clientContext = visitorData
@@ -644,6 +668,32 @@ export async function extractYouTubeLiveStream(youtubeUrl: string, env?: Env): P
 
   if (!videoId) {
     await throwOfflineOrScheduled(targetUrl, cookieHeader, htmlPlayer);
+  }
+
+  // Ensure we have visitorData even for direct /watch?v= URLs
+  if (!visitorData) {
+    try {
+      const embedRes = await fetch(`https://www.youtube.com/embed/${videoId}`, {
+        headers: {
+          'User-Agent': DESKTOP_UA,
+          'Accept-Language': 'es-419,es;q=0.9,en;q=0.8',
+          Cookie: cookieHeader,
+        },
+      });
+      if (embedRes.ok) {
+        const embedHtml = await embedRes.text();
+        visitorData = extractVisitorData(embedHtml);
+        const embedPlayer = parsePlayerResponseFromHtml(embedHtml);
+        if (embedPlayer) {
+          lastPlayer = lastPlayer ?? embedPlayer;
+          if (embedPlayer.playabilityStatus?.status === 'LIVE_STREAM_OFFLINE') {
+            await throwOfflineOrScheduled(targetUrl, cookieHeader, embedPlayer, videoId);
+          }
+        }
+      }
+    } catch {
+      // Continue without visitorData
+    }
   }
 
   // Step 2: Query Innertube player API across multiple client profiles (with visitorData + cookies)

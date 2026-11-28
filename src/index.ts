@@ -199,6 +199,7 @@ app.get('/health', (c) => {
   return c.json({
     status: 'ok',
     projectId: c.env.FIREBASE_PROJECT_ID,
+    hasYoutubeCookies: Boolean(c.env.YOUTUBE_COOKIES?.trim()),
     timestamp: new Date().toISOString(),
   });
 });
