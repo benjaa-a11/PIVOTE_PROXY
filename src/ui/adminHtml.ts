@@ -1025,6 +1025,8 @@ export function renderAdminHtml(): string {
       }
     });
 
+    let playerStallTimer = null;
+
     function openPlayerModal(name, proxyUrl) {
       $('modalChannelTitle').textContent = 'En vivo · ' + name;
       $('modalStreamUrl').textContent = proxyUrl;
@@ -1035,14 +1037,79 @@ export function renderAdminHtml(): string {
         hlsInstance.destroy();
         hlsInstance = null;
       }
+      if (playerStallTimer) {
+        clearInterval(playerStallTimer);
+        playerStallTimer = null;
+      }
 
       if (window.Hls && window.Hls.isSupported()) {
-        hlsInstance = new window.Hls();
+        hlsInstance = new window.Hls({
+          // 10-second safety delay + aggressive live tuning for slate & stream resilience
+          liveSyncDuration: 10,              // Stay 10s behind live edge so it never stutters
+          liveMaxLatencyDuration: 25,        // Allow up to 25s latency before seeking forward
+          liveDurationInfinity: true,        // Treat as infinite live stream
+          manifestLoadingRetryDelay: 1000,   // Retry manifest load after 1s
+          manifestLoadingMaxRetry: 100,      // Retry manifest many times
+          levelLoadingRetryDelay: 1000,
+          levelLoadingMaxRetry: 100,
+          fragLoadingRetryDelay: 1000,
+          fragLoadingMaxRetry: 50,
+          enableWorker: true,
+          lowLatencyMode: false,             // Prioritize stability over ultra-low latency
+          backBufferLength: 30,              // Keep 30s of back buffer
+          maxBufferLength: 20,               // Buffer up to 20s ahead
+          maxMaxBufferLength: 40,
+        });
         hlsInstance.loadSource(proxyUrl);
         hlsInstance.attachMedia(video);
         hlsInstance.on(window.Hls.Events.MANIFEST_PARSED, () => {
           video.play().catch(() => {});
         });
+
+        // Auto-recover from fatal errors (e.g., media decode errors)
+        hlsInstance.on(window.Hls.Events.ERROR, (event, data) => {
+          if (data.fatal) {
+            switch (data.type) {
+              case window.Hls.ErrorTypes.NETWORK_ERROR:
+                console.warn('[Pivote] Network error, trying to recover...');
+                hlsInstance.startLoad();
+                break;
+              case window.Hls.ErrorTypes.MEDIA_ERROR:
+                console.warn('[Pivote] Media error, trying to recover...');
+                hlsInstance.recoverMediaError();
+                break;
+              default:
+                console.error('[Pivote] Fatal error, reloading source...');
+                hlsInstance.destroy();
+                hlsInstance = new window.Hls({
+                  liveSyncDurationCount: 3,
+                  liveDurationInfinity: true,
+                  manifestLoadingMaxRetry: 100,
+                  fragLoadingMaxRetry: 50,
+                  lowLatencyMode: false,
+                });
+                hlsInstance.loadSource(proxyUrl);
+                hlsInstance.attachMedia(video);
+                break;
+            }
+          }
+        });
+
+        // Stall watchdog: if video hasn't moved in 8 seconds, nudge playback
+        let lastTime = -1;
+        playerStallTimer = setInterval(() => {
+          if (!hlsInstance || video.paused) return;
+          if (video.currentTime === lastTime && lastTime >= 0) {
+            console.warn('[Pivote] Stall detected, nudging player...');
+            // Try seeking to live edge
+            if (video.buffered.length > 0) {
+              video.currentTime = video.buffered.end(video.buffered.length - 1) - 0.5;
+            }
+            video.play().catch(() => {});
+          }
+          lastTime = video.currentTime;
+        }, 8000);
+
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
         video.src = proxyUrl;
         video.play().catch(() => {});
@@ -1057,6 +1124,10 @@ export function renderAdminHtml(): string {
       if (hlsInstance) {
         hlsInstance.destroy();
         hlsInstance = null;
+      }
+      if (playerStallTimer) {
+        clearInterval(playerStallTimer);
+        playerStallTimer = null;
       }
     });
 

@@ -77,12 +77,22 @@ export async function rewriteM3u8Manifest(
   workerOrigin: string,
   secret?: string
 ): Promise<string> {
+  const isMediaPlaylist = manifestText.includes('#EXTINF:');
+  const hasEndList = manifestText.includes('#EXT-X-ENDLIST');
+  const hasStartTag = manifestText.includes('#EXT-X-START:');
+  const shouldInjectLiveDelay = isMediaPlaylist && !hasEndList && !hasStartTag;
+
   const secretKey = secret ? await importHmacKey(secret) : null;
   const lines = manifestText.split(/\r?\n/);
   const rewrittenLines = await Promise.all(
     lines.map(async (line) => {
       const trimmed = line.trim();
       if (!trimmed) return line;
+
+      // Inject 10-second live delay buffer right after #EXTM3U for smooth playback
+      if (shouldInjectLiveDelay && trimmed === '#EXTM3U') {
+        return '#EXTM3U\n#EXT-X-START:TIME-OFFSET=-10.0';
+      }
 
       // Rewrite URI="..." attributes in tags like #EXT-X-MEDIA, #EXT-X-MAP, #EXT-X-KEY
       if (trimmed.startsWith('#')) {

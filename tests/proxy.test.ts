@@ -8,6 +8,10 @@ import {
   extractBalancedJsonObject,
   extractDirectVideoId,
 } from '../src/services/youtube';
+import {
+  buildWaitingSlateManifest,
+  getSilentSlateTsSegment,
+} from '../src/services/slateTs';
 import { timingSafeCompare } from '../src/utils/crypto';
 
 describe('YouTube URL & HTML parsing', () => {
@@ -78,6 +82,42 @@ describe('HLS Proxy security & M3U8 rewriting', () => {
       secret
     );
     expect(tampered).toBeNull();
+  });
+});
+
+describe('Waiting slate HLS & MPEG-TS', () => {
+  it('generates valid 188-byte aligned MPEG-TS with monotonic PTS per seq', () => {
+    const seg1 = getSilentSlateTsSegment(100);
+    const seg2 = getSilentSlateTsSegment(101);
+    expect(seg1.byteLength % 188).toBe(0);
+    expect(seg1[0]).toBe(0x47);
+    expect(seg2.byteLength).toBe(seg1.byteLength);
+    // PTS bytes at offset 389..393 must differ between consecutive segments
+    expect(seg1.subarray(389, 394)).not.toEqual(seg2.subarray(389, 394));
+  });
+
+  it('builds a sliding-window live manifest with 6 segments and 10s start offset', () => {
+    const manifest = buildWaitingSlateManifest('https://midominio.dev');
+    expect(manifest).toContain('#EXT-X-START:TIME-OFFSET=-10.0');
+    expect(manifest).not.toContain('#EXT-X-ENDLIST');
+    const segLines = manifest.split('\n').filter((l) => l.startsWith('https://midominio.dev/slate.ts?seq='));
+    expect(segLines.length).toBe(6);
+  });
+
+  it('injects 10s live delay into live media playlists', async () => {
+    const mediaPlaylist = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-TARGETDURATION:5',
+      '#EXTINF:5.000,',
+      'https://rr1.googlevideo.com/seg1.ts',
+    ].join('\n');
+    const rewritten = await rewriteM3u8Manifest(
+      mediaPlaylist,
+      'https://manifest.googlevideo.com/playlist.m3u8',
+      'https://midominio.dev'
+    );
+    expect(rewritten).toContain('#EXT-X-START:TIME-OFFSET=-10.0');
   });
 });
 

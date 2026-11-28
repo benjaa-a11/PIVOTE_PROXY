@@ -40,6 +40,18 @@ function getStreamCacheKey(origin: string, identifier: string): string {
   return `${origin}/__cache/stream/${encodeURIComponent(normalizeSlug(identifier) || identifier)}`;
 }
 
+interface CachedOfflineStatus {
+  code: 'CHANNEL_OFFLINE' | 'CHANNEL_SCHEDULED';
+  message: string;
+  status: 'offline' | 'scheduled';
+  scheduled?: import('./types').ScheduledBroadcast;
+  upcoming: import('./types').ScheduledBroadcast[];
+}
+
+function getOfflineCacheKey(origin: string, identifier: string): string {
+  return `${origin}/__cache/offline/${encodeURIComponent(normalizeSlug(identifier) || identifier)}`;
+}
+
 async function resolveChannelWithCache(
   env: Env,
   ctx: ExecutionContext,
@@ -66,21 +78,59 @@ async function resolveStreamWithCache(
   forceRefresh = false
 ): Promise<{ stream: ExtractedStream; cached: boolean }> {
   const cacheKey = getStreamCacheKey(origin, channel.id);
+  const offlineCacheKey = getOfflineCacheKey(origin, channel.id);
 
   if (!forceRefresh) {
     const cached = await getCachedJson<ExtractedStream>(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       return { stream: cached, cached: true };
     }
+
+    const cachedOffline = await getCachedJson<CachedOfflineStatus>(offlineCacheKey);
+    if (cachedOffline) {
+      throw new YouTubeExtractionError(
+        cachedOffline.code,
+        cachedOffline.message,
+        404,
+        {
+          status: cachedOffline.status,
+          scheduled: cachedOffline.scheduled,
+          upcoming: cachedOffline.upcoming,
+        }
+      );
+    }
   }
 
-  const stream = await extractYouTubeLiveStream(channel.youtubeUrl, env);
-  const configuredTtl = Number(env.STREAM_CACHE_TTL_SECONDS ?? '180');
-  const remainingSec = Math.max(30, Math.floor((stream.expiresAt - Date.now()) / 1000));
-  const ttl = Math.min(configuredTtl, remainingSec);
+  try {
+    const stream = await extractYouTubeLiveStream(channel.youtubeUrl, env);
+    const configuredTtl = Number(env.STREAM_CACHE_TTL_SECONDS ?? '180');
+    const remainingSec = Math.max(30, Math.floor((stream.expiresAt - Date.now()) / 1000));
+    const ttl = Math.min(configuredTtl, remainingSec);
 
-  putCachedJson(ctx, cacheKey, stream, ttl);
-  return { stream, cached: false };
+    putCachedJson(ctx, cacheKey, stream, ttl);
+    deleteCached(ctx, offlineCacheKey);
+    return { stream, cached: false };
+  } catch (err) {
+    if (
+      err instanceof YouTubeExtractionError &&
+      (err.code === 'CHANNEL_OFFLINE' || err.code === 'CHANNEL_SCHEDULED')
+    ) {
+      // Cache offline/scheduled state for 25s so HLS manifest polling doesn't hammer YouTube
+      putCachedJson(
+        ctx,
+        offlineCacheKey,
+        {
+          code: err.code,
+          message: err.message,
+          status: err.details?.status ?? (err.code === 'CHANNEL_SCHEDULED' ? 'scheduled' : 'offline'),
+          scheduled: err.details?.scheduled,
+          upcoming: err.details?.upcoming ?? [],
+        } satisfies CachedOfflineStatus,
+        25
+      );
+    }
+    throw err;
+  }
 }
 
 async function requireAdmin(
@@ -304,11 +354,16 @@ async function handleChannelProxy(c: {
   return response;
 }
 
-app.get('/slate.ts', () => {
-  return new Response(getSilentSlateTsSegment(), {
+app.get('/slate.ts', (c) => {
+  const seqParam = c.req.query('seq');
+  const parsedSeq = seqParam ? Number.parseInt(seqParam, 10) : 0;
+  const segment = getSilentSlateTsSegment(Number.isFinite(parsedSeq) ? parsedSeq : 0);
+  return new Response(segment, {
     status: 200,
     headers: {
       'Content-Type': 'video/mp2t',
+      'Content-Length': String(segment.byteLength),
+      'Accept-Ranges': 'none',
       'Cache-Control': 'public, max-age=86400',
       'Access-Control-Allow-Origin': '*',
     },
@@ -387,6 +442,7 @@ app.post('/api/channels', async (c) => {
   const origin = new URL(c.req.url).origin;
   deleteCached(c.executionCtx, getChannelCacheKey(origin, saved.id));
   deleteCached(c.executionCtx, getStreamCacheKey(origin, saved.id));
+  deleteCached(c.executionCtx, getOfflineCacheKey(origin, saved.id));
 
   return c.json(
     {
@@ -412,6 +468,8 @@ app.put('/api/channels/:id', async (c) => {
   const origin = new URL(c.req.url).origin;
   deleteCached(c.executionCtx, getChannelCacheKey(origin, id));
   deleteCached(c.executionCtx, getStreamCacheKey(origin, id));
+  deleteCached(c.executionCtx, getOfflineCacheKey(origin, id));
+  deleteCached(c.executionCtx, getOfflineCacheKey(origin, id));
 
   return c.json({
     ...saved,
@@ -430,6 +488,7 @@ app.delete('/api/channels/:id', async (c) => {
   const origin = new URL(c.req.url).origin;
   deleteCached(c.executionCtx, getChannelCacheKey(origin, id));
   deleteCached(c.executionCtx, getStreamCacheKey(origin, id));
+  deleteCached(c.executionCtx, getOfflineCacheKey(origin, id));
 
   return c.json({ deleted: true, id });
 });
