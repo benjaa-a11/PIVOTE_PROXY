@@ -35,7 +35,7 @@ export async function timingSafeCompare(provided: string, expected: string): Pro
   return crypto.subtle.timingSafeEqual(providedHash, expectedHash);
 }
 
-async function importHmacKey(secret: string): Promise<CryptoKey> {
+export async function importHmacKey(secret: string): Promise<CryptoKey> {
   return crypto.subtle.importKey(
     'raw',
     textEncoder.encode(secret),
@@ -45,10 +45,14 @@ async function importHmacKey(secret: string): Promise<CryptoKey> {
   );
 }
 
-export async function signHmac(payload: string, secret: string): Promise<string> {
-  const key = await importHmacKey(secret);
+export async function signHmacWithKey(key: CryptoKey, payload: string): Promise<string> {
   const signature = await crypto.subtle.sign('HMAC', key, textEncoder.encode(payload));
   return toBase64Url(new Uint8Array(signature));
+}
+
+export async function signHmac(payload: string, secret: string): Promise<string> {
+  const key = await importHmacKey(secret);
+  return signHmacWithKey(key, payload);
 }
 
 export async function verifyHmac(payload: string, signature: string, secret: string): Promise<boolean> {

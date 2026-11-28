@@ -1,5 +1,11 @@
 import type { Env } from '../types';
-import { decodeBase64UrlString, signHmac, toBase64Url, verifyHmac } from '../utils/crypto';
+import {
+  decodeBase64UrlString,
+  importHmacKey,
+  signHmacWithKey,
+  toBase64Url,
+  verifyHmac,
+} from '../utils/crypto';
 
 const ALLOWED_HOST_SUFFIXES = [
   'googlevideo.com',
@@ -31,13 +37,13 @@ export function isAllowedMediaUrl(rawUrl: string): boolean {
 export async function buildSignedHlsUrl(
   workerOrigin: string,
   targetUrl: string,
-  secret?: string
+  secretKey?: CryptoKey | null
 ): Promise<string> {
   const encoded = toBase64Url(targetUrl);
-  if (!secret) {
+  if (!secretKey) {
     return `${workerOrigin}/hls?u=${encoded}`;
   }
-  const sig = await signHmac(encoded, secret);
+  const sig = await signHmacWithKey(secretKey, encoded);
   return `${workerOrigin}/hls?u=${encoded}&s=${sig}`;
 }
 
@@ -71,6 +77,7 @@ export async function rewriteM3u8Manifest(
   workerOrigin: string,
   secret?: string
 ): Promise<string> {
+  const secretKey = secret ? await importHmacKey(secret) : null;
   const lines = manifestText.split(/\r?\n/);
   const rewrittenLines = await Promise.all(
     lines.map(async (line) => {
@@ -90,7 +97,7 @@ export async function rewriteM3u8Manifest(
           const originalUri = match[1];
           if (!originalUri) continue;
           const absoluteUrl = new URL(originalUri, manifestUrl).toString();
-          const proxiedUrl = await buildSignedHlsUrl(workerOrigin, absoluteUrl, secret);
+          const proxiedUrl = await buildSignedHlsUrl(workerOrigin, absoluteUrl, secretKey);
           updated = updated.replace(`URI="${originalUri}"`, `URI="${proxiedUrl}"`);
         }
         return updated;
@@ -98,7 +105,7 @@ export async function rewriteM3u8Manifest(
 
       // Non-comment line is a child playlist (.m3u8) or media segment (.ts / .m4s)
       const absoluteUrl = new URL(trimmed, manifestUrl).toString();
-      return buildSignedHlsUrl(workerOrigin, absoluteUrl, secret);
+      return buildSignedHlsUrl(workerOrigin, absoluteUrl, secretKey);
     })
   );
 
@@ -116,17 +123,48 @@ function isM3u8Response(targetUrl: string, contentType: string | null): boolean 
   }
 }
 
+function getDefaultEdgeCache(): Cache | null {
+  if (typeof caches !== 'undefined' && 'default' in caches) {
+    return (caches as unknown as { default: Cache }).default;
+  }
+  return null;
+}
+
 /**
  * Fetches an upstream HLS manifest (rewriting URLs) or streams a media segment directly.
+ * Caches immutable media segments at the Cloudflare Edge to prevent buffering/stuttering.
  */
 export async function proxyHlsTarget(
   request: Request,
   targetUrl: string,
   workerOrigin: string,
-  env: Env
+  env: Env,
+  ctx?: ExecutionContext
 ): Promise<Response> {
   if (!isAllowedMediaUrl(targetUrl)) {
     return Response.json({ error: 'Target domain not allowed' }, { status: 403, headers: CORS_HEADERS });
+  }
+
+  const rangeHeader = request.headers.get('Range');
+  const isPlaylist = isM3u8Response(targetUrl, null);
+  const edgeCache = !isPlaylist && request.method === 'GET' && !rangeHeader
+    ? getDefaultEdgeCache()
+    : null;
+  const segmentCacheKey = edgeCache ? new Request(targetUrl, { method: 'GET' }) : null;
+
+  if (edgeCache && segmentCacheKey) {
+    const cachedSeg = await edgeCache.match(segmentCacheKey);
+    if (cachedSeg) {
+      const headers = new Headers(cachedSeg.headers);
+      for (const [k, v] of Object.entries(CORS_HEADERS)) {
+        headers.set(k, v);
+      }
+      headers.set('X-Pivote-Cache', 'HIT');
+      return new Response(cachedSeg.body, {
+        status: cachedSeg.status,
+        headers,
+      });
+    }
   }
 
   const upstreamHeaders = new Headers({
@@ -136,7 +174,6 @@ export async function proxyHlsTarget(
     Referer: 'https://www.youtube.com/',
   });
 
-  const rangeHeader = request.headers.get('Range');
   if (rangeHeader) {
     upstreamHeaders.set('Range', rangeHeader);
   }
@@ -144,6 +181,7 @@ export async function proxyHlsTarget(
   const upstream = await fetch(targetUrl, {
     method: request.method === 'HEAD' ? 'HEAD' : 'GET',
     headers: upstreamHeaders,
+    signal: AbortSignal.timeout(10000),
   });
 
   if (!upstream.ok && upstream.status !== 206) {
@@ -189,9 +227,16 @@ export async function proxyHlsTarget(
   if (acceptRanges) responseHeaders.set('Accept-Ranges', acceptRanges);
 
   responseHeaders.set('Cache-Control', 'public, max-age=60');
+  responseHeaders.set('X-Pivote-Cache', 'MISS');
 
-  return new Response(upstream.body, {
+  const outResponse = new Response(upstream.body, {
     status: upstream.status,
     headers: responseHeaders,
   });
+
+  if (edgeCache && segmentCacheKey && upstream.status === 200 && ctx) {
+    ctx.waitUntil(edgeCache.put(segmentCacheKey, outResponse.clone()));
+  }
+
+  return outResponse;
 }

@@ -9,6 +9,7 @@ import {
   upsertChannel,
 } from './services/firestore';
 import { proxyHlsTarget, verifyAndDecodeHlsTarget } from './services/hlsProxy';
+import { buildWaitingSlateManifest, getSilentSlateTsSegment } from './services/slateTs';
 import {
   extractYouTubeLiveStream,
   inspectYouTubeChannelStatus,
@@ -233,13 +234,49 @@ async function handleChannelProxy(c: {
     }
   }
 
-  let { stream, cached } = await resolveStreamWithCache(
-    c.env,
-    c.executionCtx,
-    origin,
-    channel,
-    forceRefresh
-  );
+  let stream: ExtractedStream;
+  let cached = false;
+
+  try {
+    const resolved = await resolveStreamWithCache(
+      c.env,
+      c.executionCtx,
+      origin,
+      channel,
+      forceRefresh
+    );
+    stream = resolved.stream;
+    cached = resolved.cached;
+  } catch (err) {
+    if (
+      err instanceof YouTubeExtractionError &&
+      (err.code === 'CHANNEL_OFFLINE' || err.code === 'CHANNEL_SCHEDULED')
+    ) {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Expose-Headers':
+          'X-Pivote-Status, X-Pivote-Message, X-Pivote-Title, X-Pivote-Scheduled-Text, X-Pivote-Thumbnail',
+        'X-Pivote-Status': err.details?.status ?? 'offline',
+        'X-Pivote-Message': encodeURIComponent(err.message),
+      };
+      if (err.details?.scheduled) {
+        headers['X-Pivote-Title'] = encodeURIComponent(err.details.scheduled.title);
+        if (err.details.scheduled.scheduledText) {
+          headers['X-Pivote-Scheduled-Text'] = encodeURIComponent(err.details.scheduled.scheduledText);
+        }
+        if (err.details.scheduled.thumbnailUrl) {
+          headers['X-Pivote-Thumbnail'] = err.details.scheduled.thumbnailUrl;
+        }
+      }
+      return new Response(buildWaitingSlateManifest(origin), {
+        status: 200,
+        headers,
+      });
+    }
+    throw err;
+  }
 
   const effectiveMode = requestedMode === 'redirect' || requestedMode === 'proxy'
     ? requestedMode
@@ -250,7 +287,7 @@ async function handleChannelProxy(c: {
   }
 
   // Proxy and rewrite the master M3U8 playlist
-  let response = await proxyHlsTarget(c.req.raw, stream.hlsManifestUrl, origin, c.env);
+  let response = await proxyHlsTarget(c.req.raw, stream.hlsManifestUrl, origin, c.env, c.executionCtx);
 
   // If the cached manifest URL expired (403/404/410), purge cache and re-extract once
   if (cached && (response.status === 403 || response.status === 404 || response.status === 410)) {
@@ -261,11 +298,22 @@ async function handleChannelProxy(c: {
     deleteCached(c.executionCtx, getStreamCacheKey(origin, channel.id));
     const refreshed = await resolveStreamWithCache(c.env, c.executionCtx, origin, channel, true);
     stream = refreshed.stream;
-    response = await proxyHlsTarget(c.req.raw, stream.hlsManifestUrl, origin, c.env);
+    response = await proxyHlsTarget(c.req.raw, stream.hlsManifestUrl, origin, c.env, c.executionCtx);
   }
 
   return response;
 }
+
+app.get('/slate.ts', () => {
+  return new Response(getSilentSlateTsSegment(), {
+    status: 200,
+    headers: {
+      'Content-Type': 'video/mp2t',
+      'Cache-Control': 'public, max-age=86400',
+      'Access-Control-Allow-Origin': '*',
+    },
+  });
+});
 
 app.get('/proxy/:channel', (c) => handleChannelProxy(c));
 app.get('/proxy/:channel/master.m3u8', (c) => handleChannelProxy(c));
@@ -292,7 +340,7 @@ app.get('/hls', async (c) => {
   }
 
   const origin = new URL(c.req.url).origin;
-  return proxyHlsTarget(c.req.raw, targetUrl, origin, c.env);
+  return proxyHlsTarget(c.req.raw, targetUrl, origin, c.env, c.executionCtx);
 });
 
 /**
