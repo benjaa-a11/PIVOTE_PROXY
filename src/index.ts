@@ -8,7 +8,14 @@ import {
   normalizeSlug,
   upsertChannel,
 } from './services/firestore';
-import { proxyHlsTarget, verifyAndDecodeHlsTarget } from './services/hlsProxy';
+import {
+  buildUpstreamHeaders,
+  fetchWithHeaderTimeout,
+  findMatchingVariantUrl,
+  isM3u8Url,
+  proxyHlsTarget,
+  verifyAndDecodeHlsTarget,
+} from './services/hlsProxy';
 import { buildWaitingSlateManifest, getSilentSlateTsSegment } from './services/slateTs';
 import {
   extractYouTubeLiveStream,
@@ -337,7 +344,14 @@ async function handleChannelProxy(c: {
   }
 
   // Proxy and rewrite the master M3U8 playlist
-  let response = await proxyHlsTarget(c.req.raw, stream.hlsManifestUrl, origin, c.env, c.executionCtx);
+  let response = await proxyHlsTarget(
+    c.req.raw,
+    stream.hlsManifestUrl,
+    origin,
+    c.env,
+    c.executionCtx,
+    channel.slug
+  );
 
   // If the cached manifest URL expired (403/404/410), purge cache and re-extract once
   if (cached && (response.status === 403 || response.status === 404 || response.status === 410)) {
@@ -348,7 +362,14 @@ async function handleChannelProxy(c: {
     deleteCached(c.executionCtx, getStreamCacheKey(origin, channel.id));
     const refreshed = await resolveStreamWithCache(c.env, c.executionCtx, origin, channel, true);
     stream = refreshed.stream;
-    response = await proxyHlsTarget(c.req.raw, stream.hlsManifestUrl, origin, c.env, c.executionCtx);
+    response = await proxyHlsTarget(
+      c.req.raw,
+      stream.hlsManifestUrl,
+      origin,
+      c.env,
+      c.executionCtx,
+      channel.slug
+    );
   }
 
   return response;
@@ -379,6 +400,7 @@ app.get('/proxy/:channel/master.m3u8', (c) => handleChannelProxy(c));
 app.get('/hls', async (c) => {
   const encodedUrl = c.req.query('u');
   const signature = c.req.query('s');
+  const channelSlug = c.req.query('c');
 
   if (!encodedUrl) {
     return c.json({ error: 'Missing target parameter "u"' }, 400);
@@ -395,7 +417,79 @@ app.get('/hls', async (c) => {
   }
 
   const origin = new URL(c.req.url).origin;
-  return proxyHlsTarget(c.req.raw, targetUrl, origin, c.env, c.executionCtx);
+  const response = await proxyHlsTarget(
+    c.req.raw,
+    targetUrl,
+    origin,
+    c.env,
+    c.executionCtx,
+    channelSlug
+  );
+
+  // Auto-renew expired YouTube/GoogleVideo variant playlist tokens mid-stream
+  if (
+    channelSlug &&
+    isM3u8Url(targetUrl) &&
+    (response.status === 403 || response.status === 404 || response.status === 410)
+  ) {
+    logger.warn('Variant playlist expired mid-stream, renewing token', {
+      channelSlug,
+      status: response.status,
+    });
+
+    const channel = await resolveChannelWithCache(c.env, c.executionCtx, origin, channelSlug);
+    if (channel && channel.active) {
+      deleteCached(c.executionCtx, getStreamCacheKey(origin, channel.id));
+      deleteCached(c.executionCtx, getOfflineCacheKey(origin, channel.id));
+
+      try {
+        const { stream } = await resolveStreamWithCache(
+          c.env,
+          c.executionCtx,
+          origin,
+          channel,
+          true
+        );
+
+        const masterRes = await fetchWithHeaderTimeout(stream.hlsManifestUrl, {
+          method: 'GET',
+          headers: buildUpstreamHeaders(stream.hlsManifestUrl, null),
+        });
+
+        if (masterRes.ok) {
+          const masterText = await masterRes.text();
+          const finalMasterUrl = masterRes.url || stream.hlsManifestUrl;
+          const freshVariantUrl = findMatchingVariantUrl(masterText, finalMasterUrl, targetUrl);
+          if (freshVariantUrl) {
+            return proxyHlsTarget(
+              c.req.raw,
+              freshVariantUrl,
+              origin,
+              c.env,
+              c.executionCtx,
+              channel.slug
+            );
+          }
+        }
+      } catch (err) {
+        if (
+          err instanceof YouTubeExtractionError &&
+          (err.code === 'CHANNEL_OFFLINE' || err.code === 'CHANNEL_SCHEDULED')
+        ) {
+          return new Response(buildWaitingSlateManifest(origin), {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+              'Cache-Control': 'no-cache, no-store, must-revalidate',
+              'Access-Control-Allow-Origin': '*',
+            },
+          });
+        }
+      }
+    }
+  }
+
+  return response;
 });
 
 /**

@@ -21,6 +21,9 @@ const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Content-Type',
 };
 
+const DESKTOP_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
 export function isAllowedMediaUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
@@ -37,14 +40,16 @@ export function isAllowedMediaUrl(rawUrl: string): boolean {
 export async function buildSignedHlsUrl(
   workerOrigin: string,
   targetUrl: string,
-  secretKey?: CryptoKey | null
+  secretKey?: CryptoKey | null,
+  channelSlug?: string
 ): Promise<string> {
   const encoded = toBase64Url(targetUrl);
+  const channelParam = channelSlug ? `&c=${encodeURIComponent(channelSlug)}` : '';
   if (!secretKey) {
-    return `${workerOrigin}/hls?u=${encoded}`;
+    return `${workerOrigin}/hls?u=${encoded}${channelParam}`;
   }
   const sig = await signHmacWithKey(secretKey, encoded);
-  return `${workerOrigin}/hls?u=${encoded}&s=${sig}`;
+  return `${workerOrigin}/hls?u=${encoded}${channelParam}&s=${sig}`;
 }
 
 export async function verifyAndDecodeHlsTarget(
@@ -67,6 +72,31 @@ export async function verifyAndDecodeHlsTarget(
   }
 }
 
+function computeLiveStartOffset(lines: string[]): number | null {
+  let hasExtInf = false;
+  let hasEndList = false;
+  let hasStartTag = false;
+  let totalDuration = 0;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (trimmed === '#EXT-X-ENDLIST') hasEndList = true;
+    if (trimmed.startsWith('#EXT-X-START:')) hasStartTag = true;
+    if (trimmed.startsWith('#EXTINF:')) {
+      hasExtInf = true;
+      const dur = Number.parseFloat(trimmed.slice('#EXTINF:'.length));
+      if (Number.isFinite(dur) && dur > 0) {
+        totalDuration += dur;
+      }
+    }
+  }
+
+  if (!hasExtInf || hasEndList || hasStartTag) return null;
+  if (totalDuration >= 12) return -10.0;
+  if (totalDuration >= 6) return -4.0;
+  return null;
+}
+
 /**
  * Rewrites every playlist, media segment, init map, and encryption key URI inside an M3U8 manifest
  * so all downstream requests route through the Worker and avoid GoogleVideo IP-lock 403 errors.
@@ -75,23 +105,21 @@ export async function rewriteM3u8Manifest(
   manifestText: string,
   manifestUrl: string,
   workerOrigin: string,
-  secret?: string
+  secret?: string,
+  channelSlug?: string
 ): Promise<string> {
-  const isMediaPlaylist = manifestText.includes('#EXTINF:');
-  const hasEndList = manifestText.includes('#EXT-X-ENDLIST');
-  const hasStartTag = manifestText.includes('#EXT-X-START:');
-  const shouldInjectLiveDelay = isMediaPlaylist && !hasEndList && !hasStartTag;
-
   const secretKey = secret ? await importHmacKey(secret) : null;
   const lines = manifestText.split(/\r?\n/);
+  const liveStartOffset = computeLiveStartOffset(lines);
+
   const rewrittenLines = await Promise.all(
     lines.map(async (line) => {
       const trimmed = line.trim();
       if (!trimmed) return line;
 
-      // Inject 10-second live delay buffer right after #EXTM3U for smooth playback
-      if (shouldInjectLiveDelay && trimmed === '#EXTM3U') {
-        return '#EXTM3U\n#EXT-X-START:TIME-OFFSET=-10.0';
+      // Inject live delay buffer right after #EXTM3U for smooth playback
+      if (liveStartOffset !== null && trimmed === '#EXTM3U') {
+        return `#EXTM3U\n#EXT-X-START:TIME-OFFSET=${liveStartOffset.toFixed(1)}`;
       }
 
       // Rewrite URI="..." attributes in tags like #EXT-X-MEDIA, #EXT-X-MAP, #EXT-X-KEY
@@ -107,7 +135,12 @@ export async function rewriteM3u8Manifest(
           const originalUri = match[1];
           if (!originalUri) continue;
           const absoluteUrl = new URL(originalUri, manifestUrl).toString();
-          const proxiedUrl = await buildSignedHlsUrl(workerOrigin, absoluteUrl, secretKey);
+          const proxiedUrl = await buildSignedHlsUrl(
+            workerOrigin,
+            absoluteUrl,
+            secretKey,
+            channelSlug
+          );
           updated = updated.replace(`URI="${originalUri}"`, `URI="${proxiedUrl}"`);
         }
         return updated;
@@ -115,14 +148,14 @@ export async function rewriteM3u8Manifest(
 
       // Non-comment line is a child playlist (.m3u8) or media segment (.ts / .m4s)
       const absoluteUrl = new URL(trimmed, manifestUrl).toString();
-      return buildSignedHlsUrl(workerOrigin, absoluteUrl, secretKey);
+      return buildSignedHlsUrl(workerOrigin, absoluteUrl, secretKey, channelSlug);
     })
   );
 
   return rewrittenLines.join('\n');
 }
 
-function isM3u8Response(targetUrl: string, contentType: string | null): boolean {
+export function isM3u8Url(targetUrl: string, contentType: string | null = null): boolean {
   const ct = (contentType || '').toLowerCase();
   if (ct.includes('mpegurl') || ct.includes('m3u8')) return true;
   try {
@@ -140,6 +173,115 @@ function getDefaultEdgeCache(): Cache | null {
   return null;
 }
 
+function detectClientTag(targetUrl: string): string {
+  try {
+    const parsed = new URL(targetUrl);
+    const cParam = parsed.searchParams.get('c');
+    if (cParam) return cParam.toUpperCase();
+    const pathMatch = parsed.pathname.match(/\/c\/([^/]+)/i);
+    if (pathMatch?.[1]) return pathMatch[1].toUpperCase();
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+export function buildUpstreamHeaders(targetUrl: string, rangeHeader: string | null): Headers {
+  const clientTag = detectClientTag(targetUrl);
+  const headers = new Headers();
+
+  if (clientTag === 'IOS') {
+    headers.set(
+      'User-Agent',
+      'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3 like Mac OS X)'
+    );
+  } else if (clientTag === 'ANDROID_VR') {
+    headers.set(
+      'User-Agent',
+      'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip'
+    );
+  } else if (clientTag.startsWith('TVHTML5')) {
+    headers.set('User-Agent', 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version');
+    headers.set('Origin', 'https://www.youtube.com');
+    headers.set('Referer', 'https://www.youtube.com/');
+  } else if (clientTag === 'MWEB') {
+    headers.set(
+      'User-Agent',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1'
+    );
+    headers.set('Origin', 'https://www.youtube.com');
+    headers.set('Referer', 'https://www.youtube.com/');
+  } else {
+    headers.set('User-Agent', DESKTOP_UA);
+    headers.set('Origin', 'https://www.youtube.com');
+    headers.set('Referer', 'https://www.youtube.com/');
+  }
+
+  if (rangeHeader) {
+    headers.set('Range', rangeHeader);
+  }
+
+  return headers;
+}
+
+export async function fetchWithHeaderTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 10000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function extractItag(rawUrl: string): string | null {
+  const pathMatch = rawUrl.match(/\/itag\/(\d+)/);
+  if (pathMatch?.[1]) return pathMatch[1];
+  try {
+    return new URL(rawUrl).searchParams.get('itag');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Given a fresh master M3U8 text and an expired variant URL, selects the matching
+ * variant URL (by itag if present, otherwise first stream/audio variant).
+ */
+export function findMatchingVariantUrl(
+  masterManifestText: string,
+  masterUrl: string,
+  failedVariantUrl: string
+): string | null {
+  const failedItag = extractItag(failedVariantUrl);
+  const candidates: string[] = [];
+
+  for (const rawLine of masterManifestText.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    if (trimmed.startsWith('#')) {
+      const uriMatch = trimmed.match(/URI="([^"]+)"/);
+      if (uriMatch?.[1]) {
+        const abs = new URL(uriMatch[1], masterUrl).toString();
+        if (failedItag && extractItag(abs) === failedItag) return abs;
+        candidates.push(abs);
+      }
+      continue;
+    }
+
+    const abs = new URL(trimmed, masterUrl).toString();
+    if (failedItag && extractItag(abs) === failedItag) return abs;
+    candidates.push(abs);
+  }
+
+  return candidates[0] ?? null;
+}
+
 /**
  * Fetches an upstream HLS manifest (rewriting URLs) or streams a media segment directly.
  * Caches immutable media segments at the Cloudflare Edge to prevent buffering/stuttering.
@@ -149,14 +291,15 @@ export async function proxyHlsTarget(
   targetUrl: string,
   workerOrigin: string,
   env: Env,
-  ctx?: ExecutionContext
+  ctx?: ExecutionContext,
+  channelSlug?: string
 ): Promise<Response> {
   if (!isAllowedMediaUrl(targetUrl)) {
     return Response.json({ error: 'Target domain not allowed' }, { status: 403, headers: CORS_HEADERS });
   }
 
   const rangeHeader = request.headers.get('Range');
-  const isPlaylist = isM3u8Response(targetUrl, null);
+  const isPlaylist = isM3u8Url(targetUrl, null);
   const edgeCache = !isPlaylist && request.method === 'GET' && !rangeHeader
     ? getDefaultEdgeCache()
     : null;
@@ -177,21 +320,11 @@ export async function proxyHlsTarget(
     }
   }
 
-  const upstreamHeaders = new Headers({
-    'User-Agent':
-      'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3 like Mac OS X)',
-    Origin: 'https://www.youtube.com',
-    Referer: 'https://www.youtube.com/',
-  });
+  const upstreamHeaders = buildUpstreamHeaders(targetUrl, rangeHeader);
 
-  if (rangeHeader) {
-    upstreamHeaders.set('Range', rangeHeader);
-  }
-
-  const upstream = await fetch(targetUrl, {
+  const upstream = await fetchWithHeaderTimeout(targetUrl, {
     method: request.method === 'HEAD' ? 'HEAD' : 'GET',
     headers: upstreamHeaders,
-    signal: AbortSignal.timeout(10000),
   });
 
   if (!upstream.ok && upstream.status !== 206) {
@@ -202,15 +335,17 @@ export async function proxyHlsTarget(
   }
 
   const contentType = upstream.headers.get('Content-Type');
+  const finalUrl = upstream.url || targetUrl;
 
   // If it's a playlist (.m3u8), rewrite its internal URLs
-  if (isM3u8Response(targetUrl, contentType)) {
+  if (isM3u8Url(finalUrl, contentType)) {
     const rawText = await upstream.text();
     const rewritten = await rewriteM3u8Manifest(
       rawText,
-      targetUrl,
+      finalUrl,
       workerOrigin,
-      env.PROXY_SIGNING_SECRET
+      env.PROXY_SIGNING_SECRET,
+      channelSlug
     );
 
     return new Response(rewritten, {
@@ -245,7 +380,7 @@ export async function proxyHlsTarget(
   });
 
   if (edgeCache && segmentCacheKey && upstream.status === 200 && ctx) {
-    ctx.waitUntil(edgeCache.put(segmentCacheKey, outResponse.clone()));
+    ctx.waitUntil(edgeCache.put(segmentCacheKey, outResponse.clone()).catch(() => {}));
   }
 
   return outResponse;

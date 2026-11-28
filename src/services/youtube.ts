@@ -635,11 +635,6 @@ export async function extractYouTubeLiveStream(youtubeUrl: string, env?: Env): P
     lastPlayer = htmlPlayer;
 
     if (htmlPlayer) {
-      const fromHtml = buildExtractedStream(htmlPlayer, videoId ?? '', 'html:ytInitialPlayerResponse');
-      if (fromHtml) {
-        return fromHtml;
-      }
-
       const status = htmlPlayer.playabilityStatus?.status;
       if (status === 'LIVE_STREAM_OFFLINE') {
         await throwOfflineOrScheduled(targetUrl, cookieHeader, htmlPlayer, videoId ?? undefined);
@@ -688,7 +683,14 @@ export async function extractYouTubeLiveStream(youtubeUrl: string, env?: Env): P
     }
   }
 
-  // Step 3: Fallback to /embed/ and /watch?v= HTML pages
+  // Step 3: Fallback to HTML ytInitialPlayerResponse, then /embed/ and /watch?v= HTML pages
+  if (htmlPlayer) {
+    const fromHtml = buildExtractedStream(htmlPlayer, videoId, 'html:ytInitialPlayerResponse');
+    if (fromHtml) {
+      return fromHtml;
+    }
+  }
+
   const htmlFallbacks = [
     { name: 'html:embed-fallback', url: `https://www.youtube.com/embed/${videoId}` },
     ...(!htmlPlayer

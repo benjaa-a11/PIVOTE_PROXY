@@ -1095,15 +1095,18 @@ export function renderAdminHtml(): string {
           }
         });
 
-        // Stall watchdog: if video hasn't moved in 8 seconds, nudge playback
+        // Stall watchdog: if video hasn't moved in 8 seconds, nudge playback gently
         let lastTime = -1;
         playerStallTimer = setInterval(() => {
           if (!hlsInstance || video.paused) return;
           if (video.currentTime === lastTime && lastTime >= 0) {
-            console.warn('[Pivote] Stall detected, nudging player...');
-            // Try seeking to live edge
+            console.warn('[Pivote] Stall detected, recovering playback...');
+            hlsInstance.startLoad();
             if (video.buffered.length > 0) {
-              video.currentTime = video.buffered.end(video.buffered.length - 1) - 0.5;
+              const bufEnd = video.buffered.end(video.buffered.length - 1);
+              if (bufEnd - video.currentTime > 3) {
+                video.currentTime = video.currentTime + 0.25;
+              }
             }
             video.play().catch(() => {});
           }
