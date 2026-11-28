@@ -1,0 +1,31 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "pivote-proxy",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-28",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.05
+    }
+  },
+  "vars": {
+    "FIREBASE_PROJECT_ID": "studio-5370598519-a320c",
+    "FIREBASE_API_KEY": "AIzaSyDfdDm5xLxTzWQ49Xu5TkXZ_4mTRIhrJoI",
+    "FIRESTORE_COLLECTION": "channels",
+    "CHANNEL_CACHE_TTL_SECONDS": "60",
+    "STREAM_CACHE_TTL_SECONDS": "180"
+  }
+  // Secrets (configure via: npx wrangler secret put <NAME>):
+  // - ADMIN_TOKEN: Bearer token for POST/PUT/DELETE /api/channels
+  // - PROXY_SIGNING_SECRET: HMAC-SHA256 secret to sign /hls segment URLs
+  // - FIREBASE_SERVICE_ACCOUNT_JSON: (Optional) Service Account JSON for authenticated Firestore writes
+}

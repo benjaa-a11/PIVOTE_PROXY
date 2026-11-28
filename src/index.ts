@@ -1,0 +1,341 @@
+import { Hono } from 'hono';
+import { cors } from 'hono/cors';
+import { deleteCached, getCachedJson, putCachedJson } from './services/cache';
+import {
+  deleteChannel,
+  getChannelByIdOrSlug,
+  listChannels,
+  normalizeSlug,
+  upsertChannel,
+} from './services/firestore';
+import { proxyHlsTarget, verifyAndDecodeHlsTarget } from './services/hlsProxy';
+import { extractYouTubeLiveStream, YouTubeExtractionError } from './services/youtube';
+import type { ChannelRecord, Env, ExtractedStream, UpsertChannelInput } from './types';
+import { timingSafeCompare } from './utils/crypto';
+import { logger } from './utils/logger';
+
+const app = new Hono<{ Bindings: Env }>();
+
+app.use(
+  '*',
+  cors({
+    origin: '*',
+    allowMethods: ['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowHeaders: ['Content-Type', 'Authorization', 'Range', 'Origin', 'Accept'],
+    exposeHeaders: ['Content-Length', 'Content-Range', 'Content-Type'],
+  })
+);
+
+function getChannelCacheKey(origin: string, identifier: string): string {
+  return `${origin}/__cache/channel/${encodeURIComponent(normalizeSlug(identifier) || identifier)}`;
+}
+
+function getStreamCacheKey(origin: string, identifier: string): string {
+  return `${origin}/__cache/stream/${encodeURIComponent(normalizeSlug(identifier) || identifier)}`;
+}
+
+async function resolveChannelWithCache(
+  env: Env,
+  ctx: ExecutionContext,
+  origin: string,
+  identifier: string
+): Promise<ChannelRecord | null> {
+  const cacheKey = getChannelCacheKey(origin, identifier);
+  const cached = await getCachedJson<ChannelRecord>(cacheKey);
+  if (cached) return cached;
+
+  const channel = await getChannelByIdOrSlug(env, identifier);
+  if (channel) {
+    const ttl = Number(env.CHANNEL_CACHE_TTL_SECONDS ?? '60');
+    putCachedJson(ctx, cacheKey, channel, ttl);
+  }
+  return channel;
+}
+
+async function resolveStreamWithCache(
+  env: Env,
+  ctx: ExecutionContext,
+  origin: string,
+  channel: ChannelRecord,
+  forceRefresh = false
+): Promise<{ stream: ExtractedStream; cached: boolean }> {
+  const cacheKey = getStreamCacheKey(origin, channel.id);
+
+  if (!forceRefresh) {
+    const cached = await getCachedJson<ExtractedStream>(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return { stream: cached, cached: true };
+    }
+  }
+
+  const stream = await extractYouTubeLiveStream(channel.youtubeUrl);
+  const configuredTtl = Number(env.STREAM_CACHE_TTL_SECONDS ?? '180');
+  const remainingSec = Math.max(30, Math.floor((stream.expiresAt - Date.now()) / 1000));
+  const ttl = Math.min(configuredTtl, remainingSec);
+
+  putCachedJson(ctx, cacheKey, stream, ttl);
+  return { stream, cached: false };
+}
+
+async function requireAdmin(
+  authHeader: string | undefined,
+  env: Env
+): Promise<boolean> {
+  if (!env.ADMIN_TOKEN) {
+    return false;
+  }
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return false;
+  }
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) return false;
+  return timingSafeCompare(token, env.ADMIN_TOKEN);
+}
+
+app.get('/', (c) => {
+  return c.json({
+    service: 'pivote-proxy',
+    status: 'ok',
+    endpoints: {
+      proxy: '/proxy/:channel',
+      proxyM3u8: '/proxy/:channel/master.m3u8',
+      hlsSegment: '/hls?u=...&s=...',
+      channels: '/api/channels',
+      health: '/health',
+    },
+  });
+});
+
+app.get('/health', (c) => {
+  return c.json({
+    status: 'ok',
+    projectId: c.env.FIREBASE_PROJECT_ID,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+/**
+ * Main proxy handler:
+ * - GET /proxy/:channel
+ * - GET /proxy/:channel/master.m3u8
+ * Supports ?mode=proxy (default), ?mode=redirect, ?mode=json, and ?refresh=1
+ */
+async function handleChannelProxy(c: {
+  req: { param: (name: string) => string; query: (name: string) => string | undefined; url: string; raw: Request };
+  env: Env;
+  executionCtx: ExecutionContext;
+  json: (data: unknown, status?: number) => Response;
+}): Promise<Response> {
+  const rawChannel = c.req.param('channel');
+  const channelId = rawChannel.replace(/\.m3u8$/i, '').trim();
+  if (!channelId) {
+    return c.json({ error: 'Channel identifier is required' }, 400);
+  }
+
+  const origin = new URL(c.req.url).origin;
+  const forceRefresh = c.req.query('refresh') === '1';
+  const requestedMode = c.req.query('mode');
+
+  const channel = await resolveChannelWithCache(c.env, c.executionCtx, origin, channelId);
+  if (!channel) {
+    return c.json({ error: 'Channel not found', channel: channelId }, 404);
+  }
+
+  if (!channel.active) {
+    return c.json({ error: 'Channel is disabled', channel: channel.id }, 403);
+  }
+
+  let { stream, cached } = await resolveStreamWithCache(
+    c.env,
+    c.executionCtx,
+    origin,
+    channel,
+    forceRefresh
+  );
+
+  if (requestedMode === 'json') {
+    return c.json({
+      channel: {
+        id: channel.id,
+        slug: channel.slug,
+        name: channel.name,
+        youtubeUrl: channel.youtubeUrl,
+        mode: channel.mode,
+      },
+      stream: {
+        videoId: stream.videoId,
+        title: stream.title,
+        author: stream.author,
+        isLive: stream.isLive,
+        extractor: stream.extractor,
+        cached,
+        proxyUrl: `${origin}/proxy/${encodeURIComponent(channel.slug)}/master.m3u8`,
+        hlsManifestUrl: stream.hlsManifestUrl,
+      },
+    });
+  }
+
+  const effectiveMode = requestedMode === 'redirect' || requestedMode === 'proxy'
+    ? requestedMode
+    : channel.mode;
+
+  if (effectiveMode === 'redirect') {
+    return Response.redirect(stream.hlsManifestUrl, 302);
+  }
+
+  // Proxy and rewrite the master M3U8 playlist
+  let response = await proxyHlsTarget(c.req.raw, stream.hlsManifestUrl, origin, c.env);
+
+  // If the cached manifest URL expired (403/404/410), purge cache and re-extract once
+  if (cached && (response.status === 403 || response.status === 404 || response.status === 410)) {
+    logger.warn('Cached manifest returned error, refreshing extraction', {
+      channelId: channel.id,
+      status: response.status,
+    });
+    deleteCached(c.executionCtx, getStreamCacheKey(origin, channel.id));
+    const refreshed = await resolveStreamWithCache(c.env, c.executionCtx, origin, channel, true);
+    stream = refreshed.stream;
+    response = await proxyHlsTarget(c.req.raw, stream.hlsManifestUrl, origin, c.env);
+  }
+
+  return response;
+}
+
+app.get('/proxy/:channel', (c) => handleChannelProxy(c));
+app.get('/proxy/:channel/master.m3u8', (c) => handleChannelProxy(c));
+
+/**
+ * HLS segment and sub-playlist proxy endpoint.
+ */
+app.get('/hls', async (c) => {
+  const encodedUrl = c.req.query('u');
+  const signature = c.req.query('s');
+
+  if (!encodedUrl) {
+    return c.json({ error: 'Missing target parameter "u"' }, 400);
+  }
+
+  const targetUrl = await verifyAndDecodeHlsTarget(
+    encodedUrl,
+    signature,
+    c.env.PROXY_SIGNING_SECRET
+  );
+
+  if (!targetUrl) {
+    return c.json({ error: 'Invalid or unauthorized HLS target' }, 403);
+  }
+
+  const origin = new URL(c.req.url).origin;
+  return proxyHlsTarget(c.req.raw, targetUrl, origin, c.env);
+});
+
+/**
+ * List channels from Firestore (for Pivote App directory).
+ */
+app.get('/api/channels', async (c) => {
+  const channels = await listChannels(c.env);
+  const origin = new URL(c.req.url).origin;
+
+  return c.json({
+    count: channels.length,
+    channels: channels.map((ch) => ({
+      ...ch,
+      proxyUrl: `${origin}/proxy/${encodeURIComponent(ch.slug)}/master.m3u8`,
+    })),
+  });
+});
+
+app.get('/api/channels/:id', async (c) => {
+  const id = c.req.param('id');
+  const channel = await getChannelByIdOrSlug(c.env, id);
+  if (!channel) {
+    return c.json({ error: 'Channel not found' }, 404);
+  }
+
+  const origin = new URL(c.req.url).origin;
+  return c.json({
+    ...channel,
+    proxyUrl: `${origin}/proxy/${encodeURIComponent(channel.slug)}/master.m3u8`,
+  });
+});
+
+app.post('/api/channels', async (c) => {
+  if (!(await requireAdmin(c.req.header('Authorization'), c.env))) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+
+  const body = await c.req.json<UpsertChannelInput>();
+  if (!body.name || !body.youtubeUrl) {
+    return c.json({ error: '"name" and "youtubeUrl" are required' }, 400);
+  }
+
+  const saved = await upsertChannel(c.env, body);
+  const origin = new URL(c.req.url).origin;
+  deleteCached(c.executionCtx, getChannelCacheKey(origin, saved.id));
+  deleteCached(c.executionCtx, getStreamCacheKey(origin, saved.id));
+
+  return c.json(
+    {
+      ...saved,
+      proxyUrl: `${origin}/proxy/${encodeURIComponent(saved.slug)}/master.m3u8`,
+    },
+    201
+  );
+});
+
+app.put('/api/channels/:id', async (c) => {
+  if (!(await requireAdmin(c.req.header('Authorization'), c.env))) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+
+  const id = c.req.param('id');
+  const body = await c.req.json<UpsertChannelInput>();
+  if (!body.name || !body.youtubeUrl) {
+    return c.json({ error: '"name" and "youtubeUrl" are required' }, 400);
+  }
+
+  const saved = await upsertChannel(c.env, { ...body, id });
+  const origin = new URL(c.req.url).origin;
+  deleteCached(c.executionCtx, getChannelCacheKey(origin, id));
+  deleteCached(c.executionCtx, getStreamCacheKey(origin, id));
+
+  return c.json({
+    ...saved,
+    proxyUrl: `${origin}/proxy/${encodeURIComponent(saved.slug)}/master.m3u8`,
+  });
+});
+
+app.delete('/api/channels/:id', async (c) => {
+  if (!(await requireAdmin(c.req.header('Authorization'), c.env))) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+
+  const id = c.req.param('id');
+  await deleteChannel(c.env, id);
+
+  const origin = new URL(c.req.url).origin;
+  deleteCached(c.executionCtx, getChannelCacheKey(origin, id));
+  deleteCached(c.executionCtx, getStreamCacheKey(origin, id));
+
+  return c.json({ deleted: true, id });
+});
+
+app.onError((err, c) => {
+  if (err instanceof YouTubeExtractionError) {
+    logger.warn('YouTube extraction error', {
+      code: err.code,
+      message: err.message,
+      path: new URL(c.req.url).pathname,
+    });
+    return c.json({ error: err.message, code: err.code }, err.statusCode as 400 | 404 | 502 | 503);
+  }
+
+  const message = err instanceof Error ? err.message : 'Unknown error';
+  logger.error('Unhandled worker error', {
+    error: message,
+    path: new URL(c.req.url).pathname,
+  });
+  return c.json({ error: 'Internal server error' }, 500);
+});
+
+export default app;

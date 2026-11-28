@@ -1,0 +1,15 @@
+# Dependencies & build artifacts
+node_modules/
+.wrangler/
+.cloudflare/
+dist/
+
+# Local secrets & env files
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log

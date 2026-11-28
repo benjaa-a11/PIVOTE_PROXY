@@ -1,0 +1,23 @@
+{
+  "name": "pivote-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Scalable Cloudflare Worker proxy for Pivote App: resolves YouTube Live channels stored in Firebase Firestore and streams rewritten HLS (.m3u8) without WebView or Error 153.",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "types": "wrangler types",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "hono": "^4.7.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20261101.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5",
+    "wrangler": "^4.10.0"
+  }
+}
