@@ -917,6 +917,9 @@ export function renderAdminHtml(): string {
         resetForm();
         await loadChannels();
       } catch (err) {
+        const box = $('testExtractResult');
+        box.className = 'test-result err';
+        box.textContent = 'Error al guardar: ' + err.message;
         showToast('Error: ' + err.message);
       } finally {
         $('saveChannelBtn').disabled = false;

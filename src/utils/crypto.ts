@@ -71,6 +71,7 @@ function pemToArrayBuffer(pem: string): ArrayBuffer {
   const cleaned = pem
     .replace(/-----BEGIN PRIVATE KEY-----/g, '')
     .replace(/-----END PRIVATE KEY-----/g, '')
+    .replace(/\\n/g, '')
     .replace(/\s+/g, '');
   const binary = atob(cleaned);
   const bytes = new Uint8Array(binary.length);
@@ -85,7 +86,19 @@ function pemToArrayBuffer(pem: string): ArrayBuffer {
  * Zero external dependencies, safe for Cloudflare Workers Free Plan.
  */
 export async function getGoogleAccessToken(serviceAccountJson: string): Promise<string> {
-  const creds = JSON.parse(serviceAccountJson) as ServiceAccountCredentials;
+  let creds: ServiceAccountCredentials;
+  try {
+    const trimmed = serviceAccountJson.trim();
+    creds = JSON.parse(trimmed) as ServiceAccountCredentials;
+  } catch (err) {
+    throw new Error(
+      `FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  if (!creds.client_email || !creds.private_key) {
+    throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON is missing client_email or private_key');
+  }
   const now = Math.floor(Date.now() / 1000);
   const tokenUri = creds.token_uri || 'https://oauth2.googleapis.com/token';
 

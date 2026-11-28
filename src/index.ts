@@ -368,6 +368,11 @@ app.onError((err, c) => {
     error: message,
     path: new URL(c.req.url).pathname,
   });
+
+  if (message.includes('Firestore') || message.includes('FIREBASE_SERVICE_ACCOUNT_JSON') || message.includes('Google OAuth')) {
+    return c.json({ error: message }, 502);
+  }
+
   return c.json({ error: 'Internal server error' }, 500);
 });
 
