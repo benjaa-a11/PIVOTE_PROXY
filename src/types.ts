@@ -46,3 +46,29 @@ export interface ExtractedStream {
   extractedAt: number;
   expiresAt: number;
 }
+
+export interface ScheduledBroadcast {
+  videoId: string;
+  title: string;
+  scheduledStartTime?: string;
+  scheduledTimestamp?: number;
+  scheduledText?: string;
+  countdownText?: string;
+  thumbnailUrl?: string;
+  url: string;
+}
+
+export interface ChannelStatusResult {
+  status: 'live' | 'scheduled' | 'offline';
+  isLive: boolean;
+  message: string;
+  stream?: {
+    videoId: string;
+    title?: string;
+    author?: string;
+    extractor: string;
+    hlsManifestUrl: string;
+  };
+  scheduled?: ScheduledBroadcast;
+  upcoming: ScheduledBroadcast[];
+}

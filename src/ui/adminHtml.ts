@@ -527,6 +527,58 @@ export function renderAdminHtml(): string {
       color: #fca5a5;
     }
 
+    .test-result.warn {
+      display: block;
+      background: rgba(234, 179, 8, 0.12);
+      border: 1px solid rgba(234, 179, 8, 0.35);
+      color: #fde047;
+    }
+
+    .schedule-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    .schedule-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: rgba(0, 0, 0, 0.35);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 8px;
+      padding: 8px;
+    }
+
+    .schedule-thumb {
+      width: 72px;
+      height: 42px;
+      border-radius: 6px;
+      object-fit: cover;
+      background: #000;
+      flex-shrink: 0;
+    }
+
+    .schedule-meta {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .schedule-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #fff;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .schedule-time {
+      font-size: 11.5px;
+      color: #fcd34d;
+    }
+
     .toast {
       position: fixed;
       bottom: 20px;
@@ -858,6 +910,55 @@ export function renderAdminHtml(): string {
 
     $('cancelEditBtn').addEventListener('click', resetForm);
 
+    function formatScheduleTime(item) {
+      const parts = [];
+      if (item.countdownText) parts.push(item.countdownText);
+      if (item.scheduledText) parts.push(item.scheduledText);
+      if (item.scheduledStartTime && !item.scheduledText) {
+        try {
+          parts.push(new Date(item.scheduledStartTime).toLocaleString());
+        } catch {}
+      }
+      return parts.join(' · ') || 'Programado en YouTube';
+    }
+
+    function renderStatusResult(box, res) {
+      if (res.status === 'live' && res.stream) {
+        box.className = 'test-result ok';
+        box.innerHTML =
+          '<strong>EN VIVO:</strong> ' + escHtml(res.stream.title || res.stream.videoId) +
+          '<br><small>videoId: ' + escHtml(res.stream.videoId) + ' · extractor: ' + escHtml(res.stream.extractor) + '</small>';
+        return;
+      }
+
+      if (res.status === 'scheduled') {
+        const items = (res.upcoming && res.upcoming.length > 0)
+          ? res.upcoming
+          : (res.scheduled ? [res.scheduled] : []);
+        const cards = items.map((item) => {
+          const thumb = item.thumbnailUrl
+            ? '<img class="schedule-thumb" src="' + escHtml(item.thumbnailUrl) + '" alt="" />'
+            : '';
+          return '<div class="schedule-item">' +
+            thumb +
+            '<div class="schedule-meta">' +
+              '<div class="schedule-title">' + escHtml(item.title) + '</div>' +
+              '<div class="schedule-time">' + escHtml(formatScheduleTime(item)) + '</div>' +
+            '</div>' +
+          '</div>';
+        }).join('');
+
+        box.className = 'test-result warn';
+        box.innerHTML = '<strong>PROGRAMACIÓN PRÓXIMA:</strong> ' + escHtml(res.message) +
+          '<div class="schedule-list">' + cards + '</div>';
+        return;
+      }
+
+      box.className = 'test-result err';
+      box.innerHTML = '<strong>OFFLINE:</strong> ' +
+        escHtml(res.message || 'Este canal actualmente no está transmitiendo en vivo ni tiene programación próxima.');
+    }
+
     $('testExtractBtn').addEventListener('click', async () => {
       const youtubeUrl = $('youtubeUrl').value.trim();
       const box = $('testExtractResult');
@@ -874,9 +975,7 @@ export function renderAdminHtml(): string {
           method: 'POST',
           body: JSON.stringify({ youtubeUrl })
         });
-        box.className = 'test-result ok';
-        box.innerHTML = '<strong>Vivo detectado:</strong> ' + (res.title || res.videoId) +
-          '<br><small>videoId: ' + res.videoId + ' · extractor: ' + res.extractor + '</small>';
+        renderStatusResult(box, res);
       } catch (err) {
         box.className = 'test-result err';
         box.textContent = 'Error al extraer: ' + err.message;
@@ -1003,6 +1102,7 @@ export function renderAdminHtml(): string {
               </div>
             </div>
             <div class="channel-actions">
+              <button class="btn btn-sm" data-action="status">Ver estado</button>
               <button class="btn btn-sm" data-action="play">Probar player</button>
               <button class="btn btn-sm" data-action="edit">Editar</button>
               <button class="btn btn-sm btn-danger" data-action="delete">Eliminar</button>
@@ -1012,7 +1112,25 @@ export function renderAdminHtml(): string {
             <code>\${escHtml(finalUrl)}</code>
             <button class="btn btn-sm" data-action="copy">Copiar URL</button>
           </div>
+          <div class="test-result" data-role="status-box" style="margin-top:0;"></div>
         \`;
+
+        const statusBox = item.querySelector('[data-role="status-box"]');
+        item.querySelector('[data-action="status"]').addEventListener('click', async (ev) => {
+          const btn = ev.currentTarget;
+          btn.disabled = true;
+          btn.textContent = 'Consultando...';
+          try {
+            const res = await apiFetch('/proxy/' + encodeURIComponent(ch.slug) + '?mode=json&refresh=1');
+            renderStatusResult(statusBox, res);
+          } catch (err) {
+            statusBox.className = 'test-result err';
+            statusBox.textContent = err.message;
+          } finally {
+            btn.disabled = false;
+            btn.textContent = 'Ver estado';
+          }
+        });
 
         item.querySelector('[data-action="copy"]').addEventListener('click', () => copyText(finalUrl));
         item.querySelector('[data-action="play"]').addEventListener('click', () => openPlayerModal(ch.name, finalUrl));

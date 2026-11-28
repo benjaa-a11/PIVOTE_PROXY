@@ -1,4 +1,4 @@
-import type { Env, ExtractedStream } from '../types';
+import type { ChannelStatusResult, Env, ExtractedStream, ScheduledBroadcast } from '../types';
 import { logger } from '../utils/logger';
 
 const DESKTOP_UA =
@@ -6,10 +6,32 @@ const DESKTOP_UA =
 
 const YOUTUBE_CONSENT_COOKIE = 'CONSENT=YES+cb.20210328-17-p0.en+FX+999; SOCS=CAI';
 
+interface TextRun {
+  text?: string;
+}
+
+interface TextContainer {
+  simpleText?: string;
+  runs?: TextRun[];
+}
+
 interface PlayerResponse {
   playabilityStatus?: {
     status?: string;
     reason?: string;
+    liveStreamability?: {
+      liveStreamabilityRenderer?: {
+        videoId?: string;
+        offlineSlate?: {
+          liveStreamOfflineSlateRenderer?: {
+            scheduledStartTime?: string;
+            mainText?: TextContainer;
+            subtitleText?: TextContainer;
+            thumbnail?: { thumbnails?: Array<{ url?: string; width?: number }> };
+          };
+        };
+      };
+    };
   };
   videoDetails?: {
     videoId?: string;
@@ -17,6 +39,16 @@ interface PlayerResponse {
     author?: string;
     isLive?: boolean;
     isLiveContent?: boolean;
+    isUpcoming?: boolean;
+    thumbnail?: { thumbnails?: Array<{ url?: string; width?: number }> };
+  };
+  microformat?: {
+    playerMicroformatRenderer?: {
+      liveBroadcastDetails?: {
+        isLiveNow?: boolean;
+        startTimestamp?: string;
+      };
+    };
   };
   streamingData?: {
     hlsManifestUrl?: string;
@@ -26,9 +58,19 @@ interface PlayerResponse {
 
 export class YouTubeExtractionError extends Error {
   constructor(
-    public readonly code: 'INVALID_URL' | 'CHANNEL_OFFLINE' | 'EXTRACTION_BLOCKED' | 'UPSTREAM_ERROR',
+    public readonly code:
+      | 'INVALID_URL'
+      | 'CHANNEL_OFFLINE'
+      | 'CHANNEL_SCHEDULED'
+      | 'EXTRACTION_BLOCKED'
+      | 'UPSTREAM_ERROR',
     message: string,
-    public readonly statusCode: number = 502
+    public readonly statusCode: number = 502,
+    public readonly details?: {
+      status?: 'offline' | 'scheduled';
+      scheduled?: ScheduledBroadcast;
+      upcoming?: ScheduledBroadcast[];
+    }
   ) {
     super(message);
     this.name = 'YouTubeExtractionError';
@@ -336,6 +378,223 @@ function buildExtractedStream(
   };
 }
 
+function readTextContainer(tc?: TextContainer): string | undefined {
+  if (!tc) return undefined;
+  if (tc.simpleText) return tc.simpleText;
+  if (Array.isArray(tc.runs)) {
+    const joined = tc.runs.map((r) => r.text ?? '').join('').trim();
+    return joined || undefined;
+  }
+  return undefined;
+}
+
+function pickBestThumbnail(thumbnails?: Array<{ url?: string; width?: number }>): string | undefined {
+  if (!thumbnails || thumbnails.length === 0) return undefined;
+  return thumbnails[thumbnails.length - 1]?.url ?? thumbnails[0]?.url;
+}
+
+function extractScheduleFromPlayer(
+  player: PlayerResponse | null,
+  fallbackVideoId?: string
+): ScheduledBroadcast | undefined {
+  if (!player) return undefined;
+
+  const slate =
+    player.playabilityStatus?.liveStreamability?.liveStreamabilityRenderer?.offlineSlate
+      ?.liveStreamOfflineSlateRenderer;
+  const liveDetails = player.microformat?.playerMicroformatRenderer?.liveBroadcastDetails;
+  const videoId =
+    player.videoDetails?.videoId ??
+    player.playabilityStatus?.liveStreamability?.liveStreamabilityRenderer?.videoId ??
+    fallbackVideoId;
+
+  const epochSec = slate?.scheduledStartTime ? Number(slate.scheduledStartTime) : undefined;
+  const isoFromSlate =
+    epochSec && Number.isFinite(epochSec) ? new Date(epochSec * 1000).toISOString() : undefined;
+  const isoStart = liveDetails?.startTimestamp ?? isoFromSlate;
+  const timestamp = epochSec && Number.isFinite(epochSec)
+    ? epochSec
+    : isoStart
+      ? Math.floor(Date.parse(isoStart) / 1000)
+      : undefined;
+
+  const countdownText = readTextContainer(slate?.mainText);
+  const scheduledText = readTextContainer(slate?.subtitleText);
+  const isUpcoming = Boolean(player.videoDetails?.isUpcoming || slate?.scheduledStartTime || isoStart);
+
+  if (!isUpcoming || !videoId) return undefined;
+
+  return {
+    videoId,
+    title: player.videoDetails?.title || 'Transmisión programada',
+    scheduledStartTime: isoStart,
+    scheduledTimestamp: timestamp,
+    scheduledText,
+    countdownText,
+    thumbnailUrl:
+      pickBestThumbnail(slate?.thumbnail?.thumbnails) ??
+      pickBestThumbnail(player.videoDetails?.thumbnail?.thumbnails),
+    url: `https://www.youtube.com/watch?v=${videoId}`,
+  };
+}
+
+function buildChannelStreamsUrl(youtubeUrl: string): string | null {
+  try {
+    const parsed = new URL(youtubeUrl);
+    const cleanPath = parsed.pathname.replace(/\/(live|streams|videos|featured)\/?$/i, '');
+    if (
+      cleanPath.startsWith('/@') ||
+      cleanPath.startsWith('/channel/') ||
+      cleanPath.startsWith('/c/') ||
+      cleanPath.startsWith('/user/')
+    ) {
+      return `https://www.youtube.com${cleanPath}/streams`;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function extractUpcomingFromInitialData(html: string): ScheduledBroadcast[] {
+  const markers = ['var ytInitialData =', 'window["ytInitialData"] ='];
+  let rawJson: string | null = null;
+  for (const m of markers) {
+    rawJson = extractBalancedJsonObject(html, m);
+    if (rawJson) break;
+  }
+  if (!rawJson) return [];
+
+  let data: unknown;
+  try {
+    data = JSON.parse(rawJson);
+  } catch {
+    return [];
+  }
+
+  const found = new Map<string, ScheduledBroadcast>();
+  const stack: unknown[] = [data];
+
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) {
+        stack.push(node[i]);
+      }
+      continue;
+    }
+
+    const record = node as Record<string, unknown>;
+    if (
+      typeof record.videoId === 'string' &&
+      record.upcomingEventData &&
+      typeof record.upcomingEventData === 'object'
+    ) {
+      const upcoming = record.upcomingEventData as {
+        startTime?: string;
+        upcomingEventText?: TextContainer;
+      };
+      const epochSec = upcoming.startTime ? Number(upcoming.startTime) : undefined;
+      const title = readTextContainer(record.title as TextContainer | undefined) || 'Próxima transmisión';
+      const thumbs = (record.thumbnail as { thumbnails?: Array<{ url?: string; width?: number }> } | undefined)
+        ?.thumbnails;
+      const publishedText = readTextContainer(record.publishedTimeText as TextContainer | undefined);
+
+      found.set(record.videoId, {
+        videoId: record.videoId,
+        title,
+        scheduledStartTime:
+          epochSec && Number.isFinite(epochSec) ? new Date(epochSec * 1000).toISOString() : undefined,
+        scheduledTimestamp: epochSec && Number.isFinite(epochSec) ? epochSec : undefined,
+        scheduledText: readTextContainer(upcoming.upcomingEventText) ?? publishedText,
+        thumbnailUrl: pickBestThumbnail(thumbs),
+        url: `https://www.youtube.com/watch?v=${record.videoId}`,
+      });
+    }
+
+    for (const val of Object.values(record)) {
+      if (val && typeof val === 'object') {
+        stack.push(val);
+      }
+    }
+  }
+
+  return [...found.values()].sort(
+    (a, b) => (a.scheduledTimestamp ?? Number.MAX_SAFE_INTEGER) - (b.scheduledTimestamp ?? Number.MAX_SAFE_INTEGER)
+  );
+}
+
+async function fetchUpcomingFromChannelStreams(
+  youtubeUrl: string,
+  cookieHeader: string
+): Promise<ScheduledBroadcast[]> {
+  const streamsUrl = buildChannelStreamsUrl(youtubeUrl);
+  if (!streamsUrl) return [];
+
+  try {
+    const res = await fetch(streamsUrl, {
+      headers: {
+        'User-Agent': DESKTOP_UA,
+        'Accept-Language': 'es-419,es;q=0.9,en;q=0.8',
+        Cookie: cookieHeader,
+      },
+    });
+    if (!res.ok) return [];
+    const html = await res.text();
+    return extractUpcomingFromInitialData(html);
+  } catch {
+    return [];
+  }
+}
+
+async function throwOfflineOrScheduled(
+  targetUrl: string,
+  cookieHeader: string,
+  player: PlayerResponse | null,
+  videoId?: string
+): Promise<never> {
+  const fromPlayer = extractScheduleFromPlayer(player, videoId);
+  const fromStreams = await fetchUpcomingFromChannelStreams(targetUrl, cookieHeader);
+
+  const upcomingMap = new Map<string, ScheduledBroadcast>();
+  if (fromPlayer) {
+    upcomingMap.set(fromPlayer.videoId, fromPlayer);
+  }
+  for (const item of fromStreams) {
+    if (!upcomingMap.has(item.videoId)) {
+      upcomingMap.set(item.videoId, item);
+    }
+  }
+
+  const upcoming = [...upcomingMap.values()];
+  const primary = fromPlayer ?? upcoming[0];
+
+  if (primary) {
+    throw new YouTubeExtractionError(
+      'CHANNEL_SCHEDULED',
+      'Este canal no está transmitiendo en vivo ahora, pero tiene programación próxima.',
+      404,
+      {
+        status: 'scheduled',
+        scheduled: primary,
+        upcoming,
+      }
+    );
+  }
+
+  throw new YouTubeExtractionError(
+    'CHANNEL_OFFLINE',
+    'Este canal actualmente no está transmitiendo en vivo ni tiene programación próxima.',
+    404,
+    {
+      status: 'offline',
+      upcoming: [],
+    }
+  );
+}
+
 /**
  * Resolves a YouTube live channel URL (e.g., https://www.youtube.com/@luzutv/live)
  * or watch URL into an active HLS manifest URL using a multi-client fallback chain.
@@ -344,6 +603,7 @@ export async function extractYouTubeLiveStream(youtubeUrl: string, env?: Env): P
   const targetUrl = validateAndNormalizeYoutubeUrl(youtubeUrl);
   let videoId = extractDirectVideoId(targetUrl);
   let htmlPlayer: PlayerResponse | null = null;
+  let lastPlayer: PlayerResponse | null = null;
   let visitorData: string | undefined;
   const cookieHeader = buildCookieHeader(env);
 
@@ -372,6 +632,7 @@ export async function extractYouTubeLiveStream(youtubeUrl: string, env?: Env): P
     videoId = extractCanonicalVideoId(html, pageRes.url);
     visitorData = extractVisitorData(html);
     htmlPlayer = parsePlayerResponseFromHtml(html);
+    lastPlayer = htmlPlayer;
 
     if (htmlPlayer) {
       const fromHtml = buildExtractedStream(htmlPlayer, videoId ?? '', 'html:ytInitialPlayerResponse');
@@ -381,21 +642,13 @@ export async function extractYouTubeLiveStream(youtubeUrl: string, env?: Env): P
 
       const status = htmlPlayer.playabilityStatus?.status;
       if (status === 'LIVE_STREAM_OFFLINE') {
-        throw new YouTubeExtractionError(
-          'CHANNEL_OFFLINE',
-          htmlPlayer.playabilityStatus?.reason || 'The channel is currently offline',
-          404
-        );
+        await throwOfflineOrScheduled(targetUrl, cookieHeader, htmlPlayer, videoId ?? undefined);
       }
     }
   }
 
   if (!videoId) {
-    throw new YouTubeExtractionError(
-      'CHANNEL_OFFLINE',
-      'No active live videoId found for this channel',
-      404
-    );
+    await throwOfflineOrScheduled(targetUrl, cookieHeader, htmlPlayer);
   }
 
   // Step 2: Query Innertube player API across multiple client profiles (with visitorData + cookies)
@@ -406,6 +659,7 @@ export async function extractYouTubeLiveStream(youtubeUrl: string, env?: Env): P
     try {
       const player = await queryInnertubePlayer(videoId, profile, visitorData, env);
       if (!player) continue;
+      lastPlayer = player;
 
       const extracted = buildExtractedStream(player, videoId, `innertube:${profile.name}`);
       if (extracted) {
@@ -422,11 +676,7 @@ export async function extractYouTubeLiveStream(youtubeUrl: string, env?: Env): P
       });
 
       if (lastStatus === 'LIVE_STREAM_OFFLINE') {
-        throw new YouTubeExtractionError(
-          'CHANNEL_OFFLINE',
-          lastReason || 'Live stream is offline',
-          404
-        );
+        await throwOfflineOrScheduled(targetUrl, cookieHeader, player, videoId);
       }
     } catch (err) {
       if (err instanceof YouTubeExtractionError) throw err;
@@ -458,10 +708,15 @@ export async function extractYouTubeLiveStream(youtubeUrl: string, env?: Env): P
       const html = await fbRes.text();
       const fbPlayer = parsePlayerResponseFromHtml(html);
       if (fbPlayer) {
+        lastPlayer = fbPlayer;
         const extracted = buildExtractedStream(fbPlayer, videoId, fb.name);
         if (extracted) return extracted;
         lastStatus = fbPlayer.playabilityStatus?.status ?? lastStatus;
         lastReason = fbPlayer.playabilityStatus?.reason ?? lastReason;
+
+        if (lastStatus === 'LIVE_STREAM_OFFLINE') {
+          await throwOfflineOrScheduled(targetUrl, cookieHeader, fbPlayer, videoId);
+        }
       }
     }
   }
@@ -474,9 +729,45 @@ export async function extractYouTubeLiveStream(youtubeUrl: string, env?: Env): P
     );
   }
 
-  throw new YouTubeExtractionError(
-    'CHANNEL_OFFLINE',
-    lastReason || 'Live HLS manifest not available for this URL',
-    404
-  );
+  return throwOfflineOrScheduled(targetUrl, cookieHeader, lastPlayer, videoId);
+}
+
+/**
+ * Inspects a YouTube channel URL and returns a clean status object:
+ * `live`, `scheduled` (with upcoming broadcasts), or `offline` (clear message).
+ */
+export async function inspectYouTubeChannelStatus(
+  youtubeUrl: string,
+  env?: Env
+): Promise<ChannelStatusResult> {
+  try {
+    const stream = await extractYouTubeLiveStream(youtubeUrl, env);
+    return {
+      status: 'live',
+      isLive: true,
+      message: 'Transmitiendo en vivo',
+      stream: {
+        videoId: stream.videoId,
+        title: stream.title,
+        author: stream.author,
+        extractor: stream.extractor,
+        hlsManifestUrl: stream.hlsManifestUrl,
+      },
+      upcoming: [],
+    };
+  } catch (err) {
+    if (
+      err instanceof YouTubeExtractionError &&
+      (err.code === 'CHANNEL_OFFLINE' || err.code === 'CHANNEL_SCHEDULED')
+    ) {
+      return {
+        status: err.details?.status ?? (err.code === 'CHANNEL_SCHEDULED' ? 'scheduled' : 'offline'),
+        isLive: false,
+        message: err.message,
+        scheduled: err.details?.scheduled,
+        upcoming: err.details?.upcoming ?? [],
+      };
+    }
+    throw err;
+  }
 }

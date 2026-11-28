@@ -9,7 +9,11 @@ import {
   upsertChannel,
 } from './services/firestore';
 import { proxyHlsTarget, verifyAndDecodeHlsTarget } from './services/hlsProxy';
-import { extractYouTubeLiveStream, YouTubeExtractionError } from './services/youtube';
+import {
+  extractYouTubeLiveStream,
+  inspectYouTubeChannelStatus,
+  YouTubeExtractionError,
+} from './services/youtube';
 import type { ChannelRecord, Env, ExtractedStream, UpsertChannelInput } from './types';
 import { timingSafeCompare } from './utils/crypto';
 import { logger } from './utils/logger';
@@ -129,14 +133,8 @@ app.post('/api/admin/test-extract', async (c) => {
   if (!body.youtubeUrl) {
     return c.json({ error: '"youtubeUrl" is required' }, 400);
   }
-  const stream = await extractYouTubeLiveStream(body.youtubeUrl, c.env);
-  return c.json({
-    videoId: stream.videoId,
-    title: stream.title,
-    author: stream.author,
-    isLive: stream.isLive,
-    extractor: stream.extractor,
-  });
+  const statusResult = await inspectYouTubeChannelStatus(body.youtubeUrl, c.env);
+  return c.json(statusResult);
 });
 
 app.get('/health', (c) => {
@@ -178,6 +176,63 @@ async function handleChannelProxy(c: {
     return c.json({ error: 'Channel is disabled', channel: channel.id }, 403);
   }
 
+  if (requestedMode === 'json') {
+    try {
+      const { stream, cached } = await resolveStreamWithCache(
+        c.env,
+        c.executionCtx,
+        origin,
+        channel,
+        forceRefresh
+      );
+      return c.json({
+        status: 'live',
+        isLive: true,
+        message: 'Transmitiendo en vivo',
+        channel: {
+          id: channel.id,
+          slug: channel.slug,
+          name: channel.name,
+          youtubeUrl: channel.youtubeUrl,
+          mode: channel.mode,
+        },
+        stream: {
+          videoId: stream.videoId,
+          title: stream.title,
+          author: stream.author,
+          isLive: stream.isLive,
+          extractor: stream.extractor,
+          cached,
+          proxyUrl: `${origin}/proxy/${encodeURIComponent(channel.slug)}/master.m3u8`,
+          hlsManifestUrl: stream.hlsManifestUrl,
+        },
+        upcoming: [],
+      });
+    } catch (err) {
+      if (
+        err instanceof YouTubeExtractionError &&
+        (err.code === 'CHANNEL_OFFLINE' || err.code === 'CHANNEL_SCHEDULED')
+      ) {
+        return c.json({
+          status: err.details?.status ?? (err.code === 'CHANNEL_SCHEDULED' ? 'scheduled' : 'offline'),
+          isLive: false,
+          code: err.code,
+          message: err.message,
+          channel: {
+            id: channel.id,
+            slug: channel.slug,
+            name: channel.name,
+            youtubeUrl: channel.youtubeUrl,
+            mode: channel.mode,
+          },
+          scheduled: err.details?.scheduled ?? null,
+          upcoming: err.details?.upcoming ?? [],
+        });
+      }
+      throw err;
+    }
+  }
+
   let { stream, cached } = await resolveStreamWithCache(
     c.env,
     c.executionCtx,
@@ -185,28 +240,6 @@ async function handleChannelProxy(c: {
     channel,
     forceRefresh
   );
-
-  if (requestedMode === 'json') {
-    return c.json({
-      channel: {
-        id: channel.id,
-        slug: channel.slug,
-        name: channel.name,
-        youtubeUrl: channel.youtubeUrl,
-        mode: channel.mode,
-      },
-      stream: {
-        videoId: stream.videoId,
-        title: stream.title,
-        author: stream.author,
-        isLive: stream.isLive,
-        extractor: stream.extractor,
-        cached,
-        proxyUrl: `${origin}/proxy/${encodeURIComponent(channel.slug)}/master.m3u8`,
-        hlsManifestUrl: stream.hlsManifestUrl,
-      },
-    });
-  }
 
   const effectiveMode = requestedMode === 'redirect' || requestedMode === 'proxy'
     ? requestedMode
@@ -360,7 +393,17 @@ app.onError((err, c) => {
       message: err.message,
       path: new URL(c.req.url).pathname,
     });
-    return c.json({ error: err.message, code: err.code }, err.statusCode as 400 | 404 | 502 | 503);
+    return c.json(
+      {
+        error: err.message,
+        message: err.message,
+        code: err.code,
+        status: err.details?.status,
+        scheduled: err.details?.scheduled,
+        upcoming: err.details?.upcoming ?? [],
+      },
+      err.statusCode as 400 | 404 | 502 | 503
+    );
   }
 
   const message = err instanceof Error ? err.message : 'Unknown error';
