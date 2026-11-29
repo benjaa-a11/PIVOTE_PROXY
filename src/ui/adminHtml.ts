@@ -750,11 +750,12 @@ export function renderAdminHtml(): string {
   <div id="playerModal" class="modal-overlay">
     <div class="modal-card">
       <div class="card-title">
-        <span id="modalChannelTitle">Vista previa HLS</span>
+        <span id="modalChannelTitle">Vista previa</span>
         <button id="closeModalBtn" class="btn btn-sm" type="button">Cerrar</button>
       </div>
       <p id="modalStreamUrl" class="channel-yt" style="font-family: var(--mono); margin-top: 4px;"></p>
-      <video id="hlsVideo" controls autoplay playsinline></video>
+      <iframe id="cleanPlayerFrame" style="width:100%; height:400px; border:0; border-radius:10px; background:#000; margin-top:12px;" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>
+      <video id="hlsVideo" class="hidden" controls autoplay playsinline></video>
     </div>
   </div>
 
@@ -803,9 +804,14 @@ export function renderAdminHtml(): string {
       return originUrl + '/proxy/' + encodeURIComponent(clean) + '/master.m3u8';
     }
 
+    function buildCleanPlayerUrl(slug) {
+      const clean = slugify(slug) || 'canal';
+      return originUrl + '/player/' + encodeURIComponent(clean);
+    }
+
     function updateUrlPreview() {
       const slug = $('channelSlug').value || $('channelName').value;
-      $('generatedUrlPreview').textContent = buildFinalProxyUrl(slug);
+      $('generatedUrlPreview').textContent = buildCleanPlayerUrl(slug);
     }
 
     async function copyText(text) {
@@ -1027,12 +1033,11 @@ export function renderAdminHtml(): string {
 
     let playerStallTimer = null;
 
-    function openPlayerModal(name, proxyUrl) {
+    function openPlayerModal(name, playerUrl) {
       $('modalChannelTitle').textContent = 'En vivo · ' + name;
-      $('modalStreamUrl').textContent = proxyUrl;
+      $('modalStreamUrl').textContent = playerUrl;
       $('playerModal').classList.add('open');
 
-      const video = $('hlsVideo');
       if (hlsInstance) {
         hlsInstance.destroy();
         hlsInstance = null;
@@ -1042,85 +1047,14 @@ export function renderAdminHtml(): string {
         playerStallTimer = null;
       }
 
-      if (window.Hls && window.Hls.isSupported()) {
-        hlsInstance = new window.Hls({
-          // 10-second safety delay + aggressive live tuning for slate & stream resilience
-          liveSyncDuration: 10,              // Stay 10s behind live edge so it never stutters
-          liveMaxLatencyDuration: 25,        // Allow up to 25s latency before seeking forward
-          liveDurationInfinity: true,        // Treat as infinite live stream
-          manifestLoadingRetryDelay: 1000,   // Retry manifest load after 1s
-          manifestLoadingMaxRetry: 100,      // Retry manifest many times
-          levelLoadingRetryDelay: 1000,
-          levelLoadingMaxRetry: 100,
-          fragLoadingRetryDelay: 1000,
-          fragLoadingMaxRetry: 50,
-          enableWorker: true,
-          lowLatencyMode: false,             // Prioritize stability over ultra-low latency
-          backBufferLength: 30,              // Keep 30s of back buffer
-          maxBufferLength: 20,               // Buffer up to 20s ahead
-          maxMaxBufferLength: 40,
-        });
-        hlsInstance.loadSource(proxyUrl);
-        hlsInstance.attachMedia(video);
-        hlsInstance.on(window.Hls.Events.MANIFEST_PARSED, () => {
-          video.play().catch(() => {});
-        });
-
-        // Auto-recover from fatal errors (e.g., media decode errors)
-        hlsInstance.on(window.Hls.Events.ERROR, (event, data) => {
-          if (data.fatal) {
-            switch (data.type) {
-              case window.Hls.ErrorTypes.NETWORK_ERROR:
-                console.warn('[Pivote] Network error, trying to recover...');
-                hlsInstance.startLoad();
-                break;
-              case window.Hls.ErrorTypes.MEDIA_ERROR:
-                console.warn('[Pivote] Media error, trying to recover...');
-                hlsInstance.recoverMediaError();
-                break;
-              default:
-                console.error('[Pivote] Fatal error, reloading source...');
-                hlsInstance.destroy();
-                hlsInstance = new window.Hls({
-                  liveSyncDurationCount: 3,
-                  liveDurationInfinity: true,
-                  manifestLoadingMaxRetry: 100,
-                  fragLoadingMaxRetry: 50,
-                  lowLatencyMode: false,
-                });
-                hlsInstance.loadSource(proxyUrl);
-                hlsInstance.attachMedia(video);
-                break;
-            }
-          }
-        });
-
-        // Stall watchdog: if video hasn't moved in 8 seconds, nudge playback gently
-        let lastTime = -1;
-        playerStallTimer = setInterval(() => {
-          if (!hlsInstance || video.paused) return;
-          if (video.currentTime === lastTime && lastTime >= 0) {
-            console.warn('[Pivote] Stall detected, recovering playback...');
-            hlsInstance.startLoad();
-            if (video.buffered.length > 0) {
-              const bufEnd = video.buffered.end(video.buffered.length - 1);
-              if (bufEnd - video.currentTime > 3) {
-                video.currentTime = video.currentTime + 0.25;
-              }
-            }
-            video.play().catch(() => {});
-          }
-          lastTime = video.currentTime;
-        }, 8000);
-
-      } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-        video.src = proxyUrl;
-        video.play().catch(() => {});
-      }
+      const frame = $('cleanPlayerFrame');
+      frame.src = playerUrl;
     }
 
     $('closeModalBtn').addEventListener('click', () => {
       $('playerModal').classList.remove('open');
+      const frame = $('cleanPlayerFrame');
+      frame.removeAttribute('src');
       const video = $('hlsVideo');
       video.pause();
       video.removeAttribute('src');
@@ -1153,7 +1087,8 @@ export function renderAdminHtml(): string {
 
       container.innerHTML = '';
       for (const ch of filtered) {
-        const finalUrl = buildFinalProxyUrl(ch.slug);
+        const finalUrl = buildCleanPlayerUrl(ch.slug);
+        const hlsUrl = buildFinalProxyUrl(ch.slug);
         const item = document.createElement('div');
         item.className = 'channel-item';
 
@@ -1184,7 +1119,10 @@ export function renderAdminHtml(): string {
           </div>
           <div class="channel-url-bar">
             <code>\${escHtml(finalUrl)}</code>
-            <button class="btn btn-sm" data-action="copy">Copiar URL</button>
+            <div style="display:flex; gap:6px;">
+              <button class="btn btn-sm" data-action="copy">Copiar Player</button>
+              <button class="btn btn-sm" data-action="copy-hls">Copiar HLS</button>
+            </div>
           </div>
           <div class="test-result" data-role="status-box" style="margin-top:0;"></div>
         \`;
@@ -1207,6 +1145,7 @@ export function renderAdminHtml(): string {
         });
 
         item.querySelector('[data-action="copy"]').addEventListener('click', () => copyText(finalUrl));
+        item.querySelector('[data-action="copy-hls"]').addEventListener('click', () => copyText(hlsUrl));
         item.querySelector('[data-action="play"]').addEventListener('click', () => openPlayerModal(ch.name, finalUrl));
         item.querySelector('[data-action="edit"]').addEventListener('click', () => {
           $('editingId').value = ch.id;

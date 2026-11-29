@@ -1,4 +1,10 @@
-import type { ChannelStatusResult, Env, ExtractedStream, ScheduledBroadcast } from '../types';
+import type {
+  ChannelStatusResult,
+  EmbedStatusResult,
+  Env,
+  ExtractedStream,
+  ScheduledBroadcast,
+} from '../types';
 import { logger } from '../utils/logger';
 
 const DESKTOP_UA =
@@ -805,6 +811,81 @@ export async function inspectYouTubeChannelStatus(
         extractor: stream.extractor,
         hlsManifestUrl: stream.hlsManifestUrl,
       },
+      upcoming: [],
+    };
+  } catch (err) {
+    if (
+      err instanceof YouTubeExtractionError &&
+      (err.code === 'CHANNEL_OFFLINE' || err.code === 'CHANNEL_SCHEDULED')
+    ) {
+      return {
+        status: err.details?.status ?? (err.code === 'CHANNEL_SCHEDULED' ? 'scheduled' : 'offline'),
+        isLive: false,
+        message: err.message,
+        scheduled: err.details?.scheduled,
+        upcoming: err.details?.upcoming ?? [],
+      };
+    }
+    throw err;
+  }
+}
+
+/**
+ * Lightweight status & videoId resolver for the clean /player/:channel embed endpoint.
+ * Does NOT require HLS manifest extraction, so it works reliably even when datacenter
+ * IPs are restricted from calling Innertube streaming endpoints.
+ */
+export async function resolveYouTubeEmbedStatus(
+  youtubeUrl: string,
+  env?: Env
+): Promise<EmbedStatusResult> {
+  const targetUrl = validateAndNormalizeYoutubeUrl(youtubeUrl);
+  const directVideoId = extractDirectVideoId(targetUrl);
+  const cookieHeader = buildCookieHeader(env);
+
+  const fetchUrl = directVideoId
+    ? `https://www.youtube.com/watch?v=${directVideoId}`
+    : targetUrl;
+
+  let videoId: string | null = directVideoId;
+  let player: PlayerResponse | null = null;
+
+  try {
+    const pageRes = await fetch(fetchUrl, {
+      method: 'GET',
+      redirect: 'follow',
+      headers: {
+        'User-Agent': DESKTOP_UA,
+        'Accept-Language': 'es-419,es;q=0.9,en;q=0.8',
+        Cookie: cookieHeader,
+      },
+    });
+
+    if (pageRes.ok) {
+      const html = await pageRes.text();
+      videoId = extractCanonicalVideoId(html, pageRes.url) ?? videoId;
+      player = parsePlayerResponseFromHtml(html);
+    }
+  } catch {
+    // Fall back to directVideoId if available
+  }
+
+  try {
+    if (player?.playabilityStatus?.status === 'LIVE_STREAM_OFFLINE') {
+      await throwOfflineOrScheduled(targetUrl, cookieHeader, player, videoId ?? undefined);
+    }
+
+    if (!videoId) {
+      await throwOfflineOrScheduled(targetUrl, cookieHeader, player);
+    }
+
+    return {
+      status: 'live',
+      isLive: true,
+      message: 'Transmitiendo en vivo',
+      videoId,
+      title: player?.videoDetails?.title,
+      author: player?.videoDetails?.author,
       upcoming: [],
     };
   } catch (err) {

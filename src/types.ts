@@ -72,3 +72,14 @@ export interface ChannelStatusResult {
   scheduled?: ScheduledBroadcast;
   upcoming: ScheduledBroadcast[];
 }
+
+export interface EmbedStatusResult {
+  status: 'live' | 'scheduled' | 'offline';
+  isLive: boolean;
+  message: string;
+  videoId?: string;
+  title?: string;
+  author?: string;
+  scheduled?: ScheduledBroadcast;
+  upcoming: ScheduledBroadcast[];
+}

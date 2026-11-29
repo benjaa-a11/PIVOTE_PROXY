@@ -20,12 +20,14 @@ import { buildWaitingSlateManifest, getSilentSlateTsSegment } from './services/s
 import {
   extractYouTubeLiveStream,
   inspectYouTubeChannelStatus,
+  resolveYouTubeEmbedStatus,
   YouTubeExtractionError,
 } from './services/youtube';
-import type { ChannelRecord, Env, ExtractedStream, UpsertChannelInput } from './types';
+import type { ChannelRecord, EmbedStatusResult, Env, ExtractedStream, UpsertChannelInput } from './types';
 import { timingSafeCompare } from './utils/crypto';
 import { logger } from './utils/logger';
 import { renderAdminHtml } from './ui/adminHtml';
+import { renderPlayerHtml } from './ui/playerHtml';
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -57,6 +59,29 @@ interface CachedOfflineStatus {
 
 function getOfflineCacheKey(origin: string, identifier: string): string {
   return `${origin}/__cache/offline/${encodeURIComponent(normalizeSlug(identifier) || identifier)}`;
+}
+
+function getEmbedCacheKey(origin: string, identifier: string): string {
+  return `${origin}/__cache/embed/${encodeURIComponent(normalizeSlug(identifier) || identifier)}`;
+}
+
+async function resolveEmbedStatusWithCache(
+  env: Env,
+  ctx: ExecutionContext,
+  origin: string,
+  channel: ChannelRecord,
+  forceRefresh = false
+): Promise<EmbedStatusResult> {
+  const cacheKey = getEmbedCacheKey(origin, channel.id);
+  if (!forceRefresh) {
+    const cached = await getCachedJson<EmbedStatusResult>(cacheKey);
+    if (cached) return cached;
+  }
+
+  const status = await resolveYouTubeEmbedStatus(channel.youtubeUrl, env);
+  const ttl = status.isLive ? 30 : 20;
+  putCachedJson(ctx, cacheKey, status, ttl);
+  return status;
 }
 
 async function resolveChannelWithCache(
@@ -161,6 +186,8 @@ app.get('/', (c) => {
     status: 'ok',
     endpoints: {
       admin: '/admin',
+      player: '/player/:channel',
+      watch: '/watch/:channel',
       proxy: '/proxy/:channel',
       proxyM3u8: '/proxy/:channel/master.m3u8',
       hlsSegment: '/hls?u=...&s=...',
@@ -395,6 +422,64 @@ app.get('/slate.ts', (c) => {
 app.get('/proxy/:channel', (c) => handleChannelProxy(c));
 app.get('/proxy/:channel/master.m3u8', (c) => handleChannelProxy(c));
 
+async function handleCleanPlayer(c: {
+  req: { param: (name: string) => string; query: (name: string) => string | undefined; url: string };
+  env: Env;
+  executionCtx: ExecutionContext;
+  json: (data: unknown, status?: number) => Response;
+}): Promise<Response> {
+  const rawChannel = c.req.param('channel');
+  const channelId = rawChannel.replace(/\.html$/i, '').trim();
+  if (!channelId) {
+    return c.json({ error: 'Channel identifier is required' }, 400);
+  }
+
+  const origin = new URL(c.req.url).origin;
+  const forceRefresh = c.req.query('refresh') === '1';
+  const isCheck = c.req.query('check') === '1';
+  const startMuted = c.req.query('mute') === '1';
+
+  const channel = await resolveChannelWithCache(c.env, c.executionCtx, origin, channelId);
+  if (!channel) {
+    return c.json({ error: 'Channel not found', channel: channelId }, 404);
+  }
+  if (!channel.active) {
+    return c.json({ error: 'Channel is disabled', channel: channel.id }, 403);
+  }
+
+  const status = await resolveEmbedStatusWithCache(
+    c.env,
+    c.executionCtx,
+    origin,
+    channel,
+    forceRefresh
+  );
+
+  if (isCheck) {
+    return c.json(status);
+  }
+
+  const html = renderPlayerHtml({
+    channel,
+    status,
+    workerOrigin: origin,
+    startMuted,
+  });
+
+  return new Response(html, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'strict-origin-when-cross-origin',
+      'Access-Control-Allow-Origin': '*',
+    },
+  });
+}
+
+app.get('/player/:channel', (c) => handleCleanPlayer(c));
+app.get('/watch/:channel', (c) => handleCleanPlayer(c));
+
 /**
  * HLS segment and sub-playlist proxy endpoint.
  */
@@ -504,6 +589,7 @@ app.get('/api/channels', async (c) => {
     count: channels.length,
     channels: channels.map((ch) => ({
       ...ch,
+      playerUrl: `${origin}/player/${encodeURIComponent(ch.slug)}`,
       proxyUrl: `${origin}/proxy/${encodeURIComponent(ch.slug)}/master.m3u8`,
     })),
   });
@@ -519,6 +605,7 @@ app.get('/api/channels/:id', async (c) => {
   const origin = new URL(c.req.url).origin;
   return c.json({
     ...channel,
+    playerUrl: `${origin}/player/${encodeURIComponent(channel.slug)}`,
     proxyUrl: `${origin}/proxy/${encodeURIComponent(channel.slug)}/master.m3u8`,
   });
 });
