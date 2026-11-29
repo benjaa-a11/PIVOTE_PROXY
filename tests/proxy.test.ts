@@ -184,10 +184,11 @@ describe('Clean /player/:channel HTML', () => {
         upcoming: [],
       },
     });
-    expect(html).toContain('https://www.youtube.com/embed/jfKfPfyJRdk?');
-    expect(html).toContain('controls=0');
-    expect(html).toContain('cc_load_policy=0');
-    expect(html).toContain('autoplay=1');
+    expect(html).toContain('videoId: VIDEO_ID');
+    expect(html).toContain('"jfKfPfyJRdk"');
+    expect(html).toContain('controls: 0');
+    expect(html).toContain('cc_load_policy: 0');
+    expect(html).toContain('autoplay: 1');
     expect(html).not.toContain('unmute-pill');
     expect(html).not.toContain('<button');
   });

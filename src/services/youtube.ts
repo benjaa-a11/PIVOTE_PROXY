@@ -830,25 +830,54 @@ export async function inspectYouTubeChannelStatus(
   }
 }
 
+function normalizeLiveChannelUrl(normalizedUrl: string, directVideoId: string | null): string {
+  if (directVideoId) return normalizedUrl;
+  try {
+    const parsed = new URL(normalizedUrl);
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    if (
+      (cleanPath.startsWith('/@') ||
+        cleanPath.startsWith('/channel/') ||
+        cleanPath.startsWith('/c/') ||
+        cleanPath.startsWith('/user/')) &&
+      !/\/(live|streams|videos|shorts|featured)$/i.test(cleanPath)
+    ) {
+      parsed.pathname = `${cleanPath}/live`;
+      return parsed.toString();
+    }
+  } catch {
+    // keep original
+  }
+  return normalizedUrl;
+}
+
 function extractActiveLiveVideoIdFromHtml(html: string, finalUrl: string): string | null {
   const fromFinal = extractDirectVideoId(finalUrl);
   if (fromFinal) return fromFinal;
 
-  const canonicalMatch = html.match(/<link\s+rel="canonical"\s+href="([^"]+)"/i);
-  if (canonicalMatch?.[1]) {
-    const fromCanonical = extractDirectVideoId(canonicalMatch[1]);
-    if (fromCanonical) return fromCanonical;
+  // Match <link rel="canonical" href="..."> regardless of attribute order
+  const canonicalTag = html.match(/<link\b[^>]*\brel=["']canonical["'][^>]*>/i);
+  if (canonicalTag?.[0]) {
+    const hrefMatch = canonicalTag[0].match(/\bhref=["']([^"']+)["']/i);
+    if (hrefMatch?.[1]) {
+      const fromCanonical = extractDirectVideoId(hrefMatch[1]);
+      if (fromCanonical) return fromCanonical;
+    }
   }
 
-  const ogUrlMatch = html.match(/<meta\s+property="og:url"\s+content="([^"]+)"/i);
-  if (ogUrlMatch?.[1]) {
-    const fromOg = extractDirectVideoId(ogUrlMatch[1]);
-    if (fromOg) return fromOg;
+  // Match <meta property="og:url" content="..."> regardless of attribute order
+  const ogTag = html.match(/<meta\b[^>]*\bproperty=["']og:url["'][^>]*>/i);
+  if (ogTag?.[0]) {
+    const contentMatch = ogTag[0].match(/\bcontent=["']([^"']+)["']/i);
+    if (contentMatch?.[1]) {
+      const fromOg = extractDirectVideoId(contentMatch[1]);
+      if (fromOg) return fromOg;
+    }
   }
 
-  // Fallback: only match a videoId inside ytInitialData if explicitly marked as LIVE
+  // Fallback: match a videoId inside ytInitialData explicitly marked with LIVE badge/style
   const liveRendererMatch = html.match(
-    /"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})"[\s\S]{0,1200}?"style":"LIVE"/
+    /"videoId":"([a-zA-Z0-9_-]{11})"[\s\S]{0,900}?(?:"style":"LIVE"|"iconType":"LIVE"|"isLive":true)/
   );
   if (liveRendererMatch?.[1]) {
     return liveRendererMatch[1];
@@ -872,14 +901,14 @@ export async function resolveYouTubeEmbedStatus(
 
   const fetchUrl = directVideoId
     ? `https://www.youtube.com/watch?v=${directVideoId}`
-    : targetUrl;
+    : normalizeLiveChannelUrl(targetUrl, directVideoId);
 
   let videoId: string | null = directVideoId;
   let player: PlayerResponse | null = null;
   let html = '';
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 7000);
+  const timer = setTimeout(() => controller.abort(), 8000);
   try {
     const pageRes = await fetch(fetchUrl, {
       method: 'GET',
@@ -894,8 +923,25 @@ export async function resolveYouTubeEmbedStatus(
 
     if (pageRes.ok) {
       html = await pageRes.text();
-      videoId = extractActiveLiveVideoIdFromHtml(html, pageRes.url) ?? directVideoId;
       player = parsePlayerResponseFromHtml(html);
+      const fromHtml = extractActiveLiveVideoIdFromHtml(html, pageRes.url);
+
+      const isPlayerLiveOrBroadcast = Boolean(
+        player?.videoDetails?.isLive ||
+          player?.videoDetails?.isLiveContent ||
+          player?.microformat?.playerMicroformatRenderer?.liveBroadcastDetails?.isLiveNow ||
+          player?.streamingData?.hlsManifestUrl ||
+          player?.playabilityStatus?.liveStreamability
+      );
+
+      const fromPlayer =
+        directVideoId || isPlayerLiveOrBroadcast
+          ? (player?.videoDetails?.videoId ??
+              player?.playabilityStatus?.liveStreamability?.liveStreamabilityRenderer?.videoId ??
+              null)
+          : null;
+
+      videoId = fromHtml ?? fromPlayer ?? directVideoId;
     }
   } catch {
     // Fall back to directVideoId if available
@@ -906,9 +952,12 @@ export async function resolveYouTubeEmbedStatus(
   try {
     const playStatus = player?.playabilityStatus?.status;
     const isUpcoming = Boolean(player?.videoDetails?.isUpcoming);
-    const isLiveDetail = Boolean(
+    const isLiveBroadcast = Boolean(
       player?.videoDetails?.isLive ||
-        player?.microformat?.playerMicroformatRenderer?.liveBroadcastDetails?.isLiveNow
+        player?.videoDetails?.isLiveContent ||
+        player?.microformat?.playerMicroformatRenderer?.liveBroadcastDetails?.isLiveNow ||
+        player?.streamingData?.hlsManifestUrl ||
+        player?.playabilityStatus?.liveStreamability
     );
 
     if (playStatus === 'LIVE_STREAM_OFFLINE' || isUpcoming) {
@@ -916,7 +965,6 @@ export async function resolveYouTubeEmbedStatus(
     }
 
     if (!videoId) {
-      // Check if we already have ytInitialData in html before making an extra /streams fetch
       const inlineUpcoming = html ? extractUpcomingFromInitialData(html) : [];
       if (inlineUpcoming.length > 0) {
         throw new YouTubeExtractionError(
@@ -933,8 +981,8 @@ export async function resolveYouTubeEmbedStatus(
       await throwOfflineOrScheduled(targetUrl, cookieHeader, player);
     }
 
-    // If URL was a channel (/live) rather than a specific videoId, ensure it isn't a past VOD/trailer
-    if (!directVideoId && player?.videoDetails && !isLiveDetail) {
+    // Only reject as non-live VOD when URL was a channel (not direct video) AND videoDetails explicitly says not live
+    if (!directVideoId && player?.videoDetails && !isLiveBroadcast) {
       await throwOfflineOrScheduled(targetUrl, cookieHeader, player, videoId);
     }
 

@@ -62,7 +62,7 @@ function getOfflineCacheKey(origin: string, identifier: string): string {
 }
 
 function getEmbedCacheKey(origin: string, identifier: string): string {
-  return `${origin}/__cache/embed/${encodeURIComponent(normalizeSlug(identifier) || identifier)}`;
+  return `${origin}/__cache/embed-v2/${encodeURIComponent(normalizeSlug(identifier) || identifier)}`;
 }
 
 interface CachedEmbedEntry {
@@ -81,8 +81,13 @@ async function resolveEmbedStatusWithCache(
 
   const refreshAndStore = async (): Promise<EmbedStatusResult> => {
     const fresh = await resolveYouTubeEmbedStatus(channel.youtubeUrl, env);
-    // Keep in Edge Cache for 120s to serve instantly with SWR
-    putCachedJson(ctx, cacheKey, { status: fresh, fetchedAt: Date.now() } satisfies CachedEmbedEntry, 120);
+    const cacheTtlSec = fresh.isLive ? 60 : 12;
+    putCachedJson(
+      ctx,
+      cacheKey,
+      { status: fresh, fetchedAt: Date.now() } satisfies CachedEmbedEntry,
+      cacheTtlSec
+    );
     return fresh;
   };
 

@@ -20,22 +20,6 @@ export function renderPlayerHtml(options: {
 
   if (status.status === 'live' && status.videoId) {
     const safeVideoId = escHtml(status.videoId);
-    const embedParams = new URLSearchParams({
-      autoplay: '1',
-      mute: startMuted ? '1' : '0',
-      controls: '0',
-      disablekb: '1',
-      fs: '0',
-      iv_load_policy: '3',
-      cc_load_policy: '0',
-      modestbranding: '1',
-      playsinline: '1',
-      rel: '0',
-      enablejsapi: '1',
-      origin: workerOrigin,
-      widget_referrer: workerOrigin,
-    });
-    const iframeSrc = `https://www.youtube.com/embed/${encodeURIComponent(status.videoId)}?${embedParams.toString()}`;
 
     return `<!DOCTYPE html>
 <html lang="es">
@@ -74,20 +58,25 @@ export function renderPlayerHtml(options: {
       pointer-events: none;
     }
     /* Overscan hides YouTube top title bar & bottom watermark outside the 16:9 viewport */
-    #yt-player {
+    #player-wrap {
       position: absolute;
       top: -68px;
       left: -2px;
       width: calc(100% + 4px);
       height: calc(100% + 136px);
-      border: 0;
       opacity: 0;
       transition: opacity 0.22s ease-out;
       pointer-events: none;
       will-change: opacity;
     }
-    #yt-player.is-playing {
+    #player-wrap.is-playing {
       opacity: 1;
+    }
+    #player-wrap iframe {
+      width: 100%;
+      height: 100%;
+      border: 0;
+      pointer-events: none;
     }
     /* Full transparent interaction blocker: zero clicks, zero hover, zero context menu */
     #shield {
@@ -101,22 +90,19 @@ export function renderPlayerHtml(options: {
 </head>
 <body oncontextmenu="return false">
   <div id="stage">
-    <iframe
-      id="yt-player"
-      src="${escHtml(iframeSrc)}"
-      allow="autoplay; encrypted-media; accelerometer; gyroscope"
-      referrerpolicy="strict-origin-when-cross-origin"
-      tabindex="-1"
-    ></iframe>
+    <div id="player-wrap">
+      <div id="yt-player"></div>
+    </div>
   </div>
   <div id="shield"></div>
 
   <script>
     (function () {
       var VIDEO_ID = ${JSON.stringify(safeVideoId)};
-      var CHECK_URL = ${JSON.stringify(workerOrigin)} + '/player/' + ${JSON.stringify(slugEncoded)} + '?check=1';
+      var ORIGIN = ${JSON.stringify(workerOrigin)};
+      var CHECK_URL = ORIGIN + '/player/' + ${JSON.stringify(slugEncoded)} + '?check=1';
       var START_MUTED = ${startMuted ? 'true' : 'false'};
-      var iframeEl = document.getElementById('yt-player');
+      var wrapEl = document.getElementById('player-wrap');
       var player = null;
       var errorCount = 0;
       var hasSyncedInitialLive = false;
@@ -156,8 +142,8 @@ export function renderPlayerHtml(options: {
       }
 
       function setPlayingVisible(visible) {
-        if (visible) iframeEl.classList.add('is-playing');
-        else iframeEl.classList.remove('is-playing');
+        if (visible) wrapEl.classList.add('is-playing');
+        else wrapEl.classList.remove('is-playing');
       }
 
       // External bridge ready for Flutter WebViewController.runJavaScript / postMessage
@@ -204,6 +190,25 @@ export function renderPlayerHtml(options: {
 
       window.onYouTubeIframeAPIReady = function () {
         player = new YT.Player('yt-player', {
+          width: '100%',
+          height: '100%',
+          videoId: VIDEO_ID,
+          host: 'https://www.youtube.com',
+          playerVars: {
+            autoplay: 1,
+            mute: START_MUTED ? 1 : 0,
+            controls: 0,
+            disablekb: 1,
+            fs: 0,
+            iv_load_policy: 3,
+            cc_load_policy: 0,
+            modestbranding: 1,
+            playsinline: 1,
+            rel: 0,
+            enablejsapi: 1,
+            origin: ORIGIN,
+            widget_referrer: ORIGIN
+          },
           events: {
             onReady: function (e) {
               try {
@@ -215,11 +220,17 @@ export function renderPlayerHtml(options: {
                 }
                 e.target.playVideo();
 
+                if (e.target.getPlayerState && e.target.getPlayerState() === 1) {
+                  setPlayingVisible(true);
+                }
+
                 // Guarantee autoplay if WebView/browser policy blocked unmuted start
                 setTimeout(function () {
                   try {
                     var st = e.target.getPlayerState();
-                    if (st !== 1 && st !== 3) {
+                    if (st === 1) {
+                      setPlayingVisible(true);
+                    } else if (st !== 3) {
                       e.target.mute();
                       e.target.playVideo();
                     }
@@ -295,6 +306,7 @@ export function renderPlayerHtml(options: {
           var cur = player.getCurrentTime ? player.getCurrentTime() : -1;
 
           if (state === 1) {
+            setPlayingVisible(true);
             stripCaptions(player);
             syncToLiveEdge(player, false);
             if (cur >= 0 && cur === lastCurrentTime) {
