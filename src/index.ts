@@ -65,6 +65,11 @@ function getEmbedCacheKey(origin: string, identifier: string): string {
   return `${origin}/__cache/embed/${encodeURIComponent(normalizeSlug(identifier) || identifier)}`;
 }
 
+interface CachedEmbedEntry {
+  status: EmbedStatusResult;
+  fetchedAt: number;
+}
+
 async function resolveEmbedStatusWithCache(
   env: Env,
   ctx: ExecutionContext,
@@ -73,15 +78,28 @@ async function resolveEmbedStatusWithCache(
   forceRefresh = false
 ): Promise<EmbedStatusResult> {
   const cacheKey = getEmbedCacheKey(origin, channel.id);
+
+  const refreshAndStore = async (): Promise<EmbedStatusResult> => {
+    const fresh = await resolveYouTubeEmbedStatus(channel.youtubeUrl, env);
+    // Keep in Edge Cache for 120s to serve instantly with SWR
+    putCachedJson(ctx, cacheKey, { status: fresh, fetchedAt: Date.now() } satisfies CachedEmbedEntry, 120);
+    return fresh;
+  };
+
   if (!forceRefresh) {
-    const cached = await getCachedJson<EmbedStatusResult>(cacheKey);
-    if (cached) return cached;
+    const cached = await getCachedJson<CachedEmbedEntry>(cacheKey);
+    if (cached && cached.status) {
+      const ageMs = Date.now() - cached.fetchedAt;
+      const freshWindowMs = cached.status.isLive ? 20000 : 10000;
+      if (ageMs > freshWindowMs) {
+        // Stale-While-Revalidate: return instantly (<2ms) and refresh in background
+        ctx.waitUntil(refreshAndStore().catch(() => {}));
+      }
+      return cached.status;
+    }
   }
 
-  const status = await resolveYouTubeEmbedStatus(channel.youtubeUrl, env);
-  const ttl = status.isLive ? 30 : 20;
-  putCachedJson(ctx, cacheKey, status, ttl);
-  return status;
+  return refreshAndStore();
 }
 
 async function resolveChannelWithCache(
@@ -625,10 +643,12 @@ app.post('/api/channels', async (c) => {
   deleteCached(c.executionCtx, getChannelCacheKey(origin, saved.id));
   deleteCached(c.executionCtx, getStreamCacheKey(origin, saved.id));
   deleteCached(c.executionCtx, getOfflineCacheKey(origin, saved.id));
+  deleteCached(c.executionCtx, getEmbedCacheKey(origin, saved.id));
 
   return c.json(
     {
       ...saved,
+      playerUrl: `${origin}/player/${encodeURIComponent(saved.slug)}`,
       proxyUrl: `${origin}/proxy/${encodeURIComponent(saved.slug)}/master.m3u8`,
     },
     201
@@ -651,10 +671,11 @@ app.put('/api/channels/:id', async (c) => {
   deleteCached(c.executionCtx, getChannelCacheKey(origin, id));
   deleteCached(c.executionCtx, getStreamCacheKey(origin, id));
   deleteCached(c.executionCtx, getOfflineCacheKey(origin, id));
-  deleteCached(c.executionCtx, getOfflineCacheKey(origin, id));
+  deleteCached(c.executionCtx, getEmbedCacheKey(origin, id));
 
   return c.json({
     ...saved,
+    playerUrl: `${origin}/player/${encodeURIComponent(saved.slug)}`,
     proxyUrl: `${origin}/proxy/${encodeURIComponent(saved.slug)}/master.m3u8`,
   });
 });
@@ -671,6 +692,7 @@ app.delete('/api/channels/:id', async (c) => {
   deleteCached(c.executionCtx, getChannelCacheKey(origin, id));
   deleteCached(c.executionCtx, getStreamCacheKey(origin, id));
   deleteCached(c.executionCtx, getOfflineCacheKey(origin, id));
+  deleteCached(c.executionCtx, getEmbedCacheKey(origin, id));
 
   return c.json({ deleted: true, id });
 });

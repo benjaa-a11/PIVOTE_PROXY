@@ -13,6 +13,7 @@ import {
   buildWaitingSlateManifest,
   getSilentSlateTsSegment,
 } from '../src/services/slateTs';
+import { renderPlayerHtml } from '../src/ui/playerHtml';
 import { timingSafeCompare } from '../src/utils/crypto';
 
 describe('YouTube URL & HTML parsing', () => {
@@ -158,6 +159,62 @@ describe('Waiting slate HLS & MPEG-TS', () => {
       'https://midominio.dev'
     );
     expect(rewritten).toContain('#EXT-X-START:TIME-OFFSET=-10.0');
+  });
+});
+
+describe('Clean /player/:channel HTML', () => {
+  const sampleChannel = {
+    id: 'luzutv',
+    slug: 'luzutv',
+    name: 'Luzu TV',
+    youtubeUrl: 'https://www.youtube.com/@luzutv/live',
+    active: true,
+    mode: 'proxy' as const,
+  };
+
+  it('renders pure live video with zero buttons, overscan, and captions disabled', () => {
+    const html = renderPlayerHtml({
+      channel: sampleChannel,
+      workerOrigin: 'https://pivote-proxy.provip.workers.dev',
+      status: {
+        status: 'live',
+        isLive: true,
+        message: 'En vivo',
+        videoId: 'jfKfPfyJRdk',
+        upcoming: [],
+      },
+    });
+    expect(html).toContain('https://www.youtube.com/embed/jfKfPfyJRdk?');
+    expect(html).toContain('controls=0');
+    expect(html).toContain('cc_load_policy=0');
+    expect(html).toContain('autoplay=1');
+    expect(html).not.toContain('unmute-pill');
+    expect(html).not.toContain('<button');
+  });
+
+  it('renders compact bottom-right corner pill when scheduled', () => {
+    const html = renderPlayerHtml({
+      channel: sampleChannel,
+      workerOrigin: 'https://pivote-proxy.provip.workers.dev',
+      status: {
+        status: 'scheduled',
+        isLive: false,
+        message: 'Sin transmisión en vivo',
+        scheduled: {
+          videoId: 'jD5yL0M-5RE',
+          title: '¡NOS VEMOS EL LUNES!',
+          countdownText: 'Comenzará en 10 horas',
+          scheduledText: '30 de noviembre a las 6:45 GMT-3',
+          thumbnailUrl: 'https://i.ytimg.com/vi/jD5yL0M-5RE/maxresdefault.jpg',
+          url: 'https://www.youtube.com/watch?v=jD5yL0M-5RE',
+        },
+        upcoming: [],
+      },
+    });
+    expect(html).toContain('corner-pill');
+    expect(html).toContain('¡NOS VEMOS EL LUNES!');
+    expect(html).not.toContain('La transmisión comenzará automáticamente');
+    expect(html).not.toContain('<button');
   });
 });
 

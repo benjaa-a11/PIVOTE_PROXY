@@ -830,6 +830,33 @@ export async function inspectYouTubeChannelStatus(
   }
 }
 
+function extractActiveLiveVideoIdFromHtml(html: string, finalUrl: string): string | null {
+  const fromFinal = extractDirectVideoId(finalUrl);
+  if (fromFinal) return fromFinal;
+
+  const canonicalMatch = html.match(/<link\s+rel="canonical"\s+href="([^"]+)"/i);
+  if (canonicalMatch?.[1]) {
+    const fromCanonical = extractDirectVideoId(canonicalMatch[1]);
+    if (fromCanonical) return fromCanonical;
+  }
+
+  const ogUrlMatch = html.match(/<meta\s+property="og:url"\s+content="([^"]+)"/i);
+  if (ogUrlMatch?.[1]) {
+    const fromOg = extractDirectVideoId(ogUrlMatch[1]);
+    if (fromOg) return fromOg;
+  }
+
+  // Fallback: only match a videoId inside ytInitialData if explicitly marked as LIVE
+  const liveRendererMatch = html.match(
+    /"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})"[\s\S]{0,1200}?"style":"LIVE"/
+  );
+  if (liveRendererMatch?.[1]) {
+    return liveRendererMatch[1];
+  }
+
+  return null;
+}
+
 /**
  * Lightweight status & videoId resolver for the clean /player/:channel embed endpoint.
  * Does NOT require HLS manifest extraction, so it works reliably even when datacenter
@@ -849,11 +876,15 @@ export async function resolveYouTubeEmbedStatus(
 
   let videoId: string | null = directVideoId;
   let player: PlayerResponse | null = null;
+  let html = '';
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
   try {
     const pageRes = await fetch(fetchUrl, {
       method: 'GET',
       redirect: 'follow',
+      signal: controller.signal,
       headers: {
         'User-Agent': DESKTOP_UA,
         'Accept-Language': 'es-419,es;q=0.9,en;q=0.8',
@@ -862,27 +893,55 @@ export async function resolveYouTubeEmbedStatus(
     });
 
     if (pageRes.ok) {
-      const html = await pageRes.text();
-      videoId = extractCanonicalVideoId(html, pageRes.url) ?? videoId;
+      html = await pageRes.text();
+      videoId = extractActiveLiveVideoIdFromHtml(html, pageRes.url) ?? directVideoId;
       player = parsePlayerResponseFromHtml(html);
     }
   } catch {
     // Fall back to directVideoId if available
+  } finally {
+    clearTimeout(timer);
   }
 
   try {
-    if (player?.playabilityStatus?.status === 'LIVE_STREAM_OFFLINE') {
+    const playStatus = player?.playabilityStatus?.status;
+    const isUpcoming = Boolean(player?.videoDetails?.isUpcoming);
+    const isLiveDetail = Boolean(
+      player?.videoDetails?.isLive ||
+        player?.microformat?.playerMicroformatRenderer?.liveBroadcastDetails?.isLiveNow
+    );
+
+    if (playStatus === 'LIVE_STREAM_OFFLINE' || isUpcoming) {
       await throwOfflineOrScheduled(targetUrl, cookieHeader, player, videoId ?? undefined);
     }
 
     if (!videoId) {
+      // Check if we already have ytInitialData in html before making an extra /streams fetch
+      const inlineUpcoming = html ? extractUpcomingFromInitialData(html) : [];
+      if (inlineUpcoming.length > 0) {
+        throw new YouTubeExtractionError(
+          'CHANNEL_SCHEDULED',
+          'Sin transmisión en vivo',
+          404,
+          {
+            status: 'scheduled',
+            scheduled: inlineUpcoming[0],
+            upcoming: inlineUpcoming,
+          }
+        );
+      }
       await throwOfflineOrScheduled(targetUrl, cookieHeader, player);
+    }
+
+    // If URL was a channel (/live) rather than a specific videoId, ensure it isn't a past VOD/trailer
+    if (!directVideoId && player?.videoDetails && !isLiveDetail) {
+      await throwOfflineOrScheduled(targetUrl, cookieHeader, player, videoId);
     }
 
     return {
       status: 'live',
       isLive: true,
-      message: 'Transmitiendo en vivo',
+      message: 'En vivo',
       videoId,
       title: player?.videoDetails?.title,
       author: player?.videoDetails?.author,

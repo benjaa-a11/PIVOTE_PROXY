@@ -16,12 +16,26 @@ export function renderPlayerHtml(options: {
   startMuted?: boolean;
 }): string {
   const { channel, status, workerOrigin, startMuted = false } = options;
-  const channelName = escHtml(channel.name);
   const slugEncoded = encodeURIComponent(channel.slug);
 
   if (status.status === 'live' && status.videoId) {
     const safeVideoId = escHtml(status.videoId);
-    const safeOrigin = escHtml(workerOrigin);
+    const embedParams = new URLSearchParams({
+      autoplay: '1',
+      mute: startMuted ? '1' : '0',
+      controls: '0',
+      disablekb: '1',
+      fs: '0',
+      iv_load_policy: '3',
+      cc_load_policy: '0',
+      modestbranding: '1',
+      playsinline: '1',
+      rel: '0',
+      enablejsapi: '1',
+      origin: workerOrigin,
+      widget_referrer: workerOrigin,
+    });
+    const iframeSrc = `https://www.youtube.com/embed/${encodeURIComponent(status.videoId)}?${embedParams.toString()}`;
 
     return `<!DOCTYPE html>
 <html lang="es">
@@ -29,17 +43,26 @@ export function renderPlayerHtml(options: {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <meta name="referrer" content="strict-origin-when-cross-origin" />
-  <title>${channelName}</title>
+  <link rel="preconnect" href="https://www.youtube.com" crossorigin />
+  <link rel="preconnect" href="https://www.google.com" crossorigin />
+  <link rel="preconnect" href="https://googlevideo.com" crossorigin />
+  <link rel="preconnect" href="https://i.ytimg.com" crossorigin />
   <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+      -webkit-user-select: none;
+    }
     html, body {
       width: 100%;
       height: 100%;
       background: #000;
       overflow: hidden;
-      font-family: Inter, system-ui, -apple-system, sans-serif;
-      user-select: none;
-      -webkit-user-select: none;
+      touch-action: none;
+      cursor: default;
     }
     #stage {
       position: fixed;
@@ -48,175 +71,264 @@ export function renderPlayerHtml(options: {
       height: 100vh;
       background: #000;
       overflow: hidden;
-    }
-    #yt-player {
-      position: absolute;
-      inset: 0;
-      width: 100%;
-      height: 100%;
-      border: 0;
       pointer-events: none;
     }
-    /* Transparent shield prevents clicks on YouTube logo/title/share overlays */
+    /* Overscan hides YouTube top title bar & bottom watermark outside the 16:9 viewport */
+    #yt-player {
+      position: absolute;
+      top: -68px;
+      left: -2px;
+      width: calc(100% + 4px);
+      height: calc(100% + 136px);
+      border: 0;
+      opacity: 0;
+      transition: opacity 0.22s ease-out;
+      pointer-events: none;
+      will-change: opacity;
+    }
+    #yt-player.is-playing {
+      opacity: 1;
+    }
+    /* Full transparent interaction blocker: zero clicks, zero hover, zero context menu */
     #shield {
       position: fixed;
       inset: 0;
-      z-index: 10;
+      z-index: 9999;
       background: transparent;
-    }
-    #unmute-pill {
-      position: fixed;
-      bottom: 20px;
-      right: 20px;
-      z-index: 20;
-      display: none;
-      align-items: center;
-      gap: 8px;
-      background: rgba(15, 15, 20, 0.86);
-      color: #fff;
-      border: 1px solid rgba(255, 255, 255, 0.22);
-      border-radius: 999px;
-      padding: 10px 16px;
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
-      backdrop-filter: blur(8px);
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
-    }
-    #unmute-pill.visible {
-      display: inline-flex;
+      touch-action: none;
     }
   </style>
 </head>
-<body>
+<body oncontextmenu="return false">
   <div id="stage">
-    <div id="yt-player"></div>
+    <iframe
+      id="yt-player"
+      src="${escHtml(iframeSrc)}"
+      allow="autoplay; encrypted-media; accelerometer; gyroscope"
+      referrerpolicy="strict-origin-when-cross-origin"
+      tabindex="-1"
+    ></iframe>
   </div>
   <div id="shield"></div>
-  <button id="unmute-pill" type="button">Tocar para activar sonido</button>
 
   <script>
     (function () {
       var VIDEO_ID = ${JSON.stringify(safeVideoId)};
-      var ORIGIN = ${JSON.stringify(safeOrigin)};
+      var CHECK_URL = ${JSON.stringify(workerOrigin)} + '/player/' + ${JSON.stringify(slugEncoded)} + '?check=1';
       var START_MUTED = ${startMuted ? 'true' : 'false'};
-      var CHECK_URL = ORIGIN + '/player/' + ${JSON.stringify(slugEncoded)} + '?check=1';
+      var iframeEl = document.getElementById('yt-player');
       var player = null;
       var errorCount = 0;
-      var unmutePill = document.getElementById('unmute-pill');
+      var hasSyncedInitialLive = false;
+      var lastCurrentTime = -1;
+      var stallTicks = 0;
+
+      // Block all touch/mouse/keyboard interactions from reaching the embed
+      var blockEvent = function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        return false;
+      };
       var shield = document.getElementById('shield');
+      ['click', 'dblclick', 'mousedown', 'mouseup', 'touchstart', 'touchend', 'contextmenu'].forEach(function (evt) {
+        shield.addEventListener(evt, blockEvent, { passive: false });
+      });
+      window.addEventListener('keydown', blockEvent, { passive: false });
 
-      function showUnmutePill(show) {
-        if (show) unmutePill.classList.add('visible');
-        else unmutePill.classList.remove('visible');
-      }
-
-      function tryUnmute() {
-        if (!player) return;
+      function stripCaptions(target) {
         try {
-          player.unMute();
-          player.setVolume(100);
-          player.playVideo();
-          showUnmutePill(false);
+          if (target && typeof target.unloadModule === 'function') {
+            target.unloadModule('captions');
+            target.unloadModule('cc');
+          }
         } catch (e) {}
       }
 
-      unmutePill.addEventListener('click', tryUnmute);
-      shield.addEventListener('click', function () {
-        if (player && typeof player.isMuted === 'function' && player.isMuted()) {
-          tryUnmute();
+      function syncToLiveEdge(target, force) {
+        try {
+          if (!target || typeof target.getDuration !== 'function') return;
+          var dur = target.getDuration();
+          var cur = target.getCurrentTime();
+          if (dur > 0 && (force || (dur - cur > 18))) {
+            target.seekTo(dur, true);
+          }
+        } catch (e) {}
+      }
+
+      function setPlayingVisible(visible) {
+        if (visible) iframeEl.classList.add('is-playing');
+        else iframeEl.classList.remove('is-playing');
+      }
+
+      // External bridge ready for Flutter WebViewController.runJavaScript / postMessage
+      window.pivotePlayer = {
+        mute: function () { try { player && player.mute(); } catch (e) {} },
+        unmute: function () {
+          try {
+            if (player) {
+              player.unMute();
+              player.setVolume(100);
+              player.playVideo();
+            }
+          } catch (e) {}
+        },
+        setMuted: function (muted) {
+          if (muted) window.pivotePlayer.mute();
+          else window.pivotePlayer.unmute();
+        },
+        setVolume: function (vol) {
+          try {
+            if (player) {
+              player.setVolume(Math.max(0, Math.min(100, Number(vol) || 0)));
+              if (vol > 0) player.unMute();
+            }
+          } catch (e) {}
+        },
+        isMuted: function () {
+          try { return player ? Boolean(player.isMuted()) : START_MUTED; } catch (e) { return false; }
+        },
+        syncLive: function () { syncToLiveEdge(player, true); }
+      };
+
+      window.addEventListener('message', function (ev) {
+        var msg = ev && ev.data;
+        if (typeof msg === 'string') {
+          try { msg = JSON.parse(msg); } catch (e) { return; }
         }
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.pivoteAction === 'mute') window.pivotePlayer.mute();
+        else if (msg.pivoteAction === 'unmute') window.pivotePlayer.unmute();
+        else if (msg.pivoteAction === 'setVolume') window.pivotePlayer.setVolume(msg.value);
+        else if (msg.pivoteAction === 'syncLive') window.pivotePlayer.syncLive();
       });
 
       window.onYouTubeIframeAPIReady = function () {
         player = new YT.Player('yt-player', {
-          width: '100%',
-          height: '100%',
-          videoId: VIDEO_ID,
-          host: 'https://www.youtube.com',
-          playerVars: {
-            autoplay: 1,
-            controls: 0,
-            disablekb: 1,
-            fs: 0,
-            iv_load_policy: 3,
-            modestbranding: 1,
-            playsinline: 1,
-            rel: 0,
-            enablejsapi: 1,
-            origin: ORIGIN,
-            mute: START_MUTED ? 1 : 0
-          },
           events: {
             onReady: function (e) {
               try {
+                stripCaptions(e.target);
                 if (START_MUTED) {
                   e.target.mute();
-                  showUnmutePill(true);
+                } else {
+                  e.target.setVolume(100);
                 }
                 e.target.playVideo();
 
-                // Fallback: if WebView blocked unmuted autoplay, mute and start automatically
+                // Guarantee autoplay if WebView/browser policy blocked unmuted start
                 setTimeout(function () {
                   try {
-                    var state = e.target.getPlayerState();
-                    if (state !== 1 && state !== 3) {
+                    var st = e.target.getPlayerState();
+                    if (st !== 1 && st !== 3) {
                       e.target.mute();
                       e.target.playVideo();
-                      showUnmutePill(true);
                     }
                   } catch (err) {}
-                }, 1600);
+                }, 900);
               } catch (err) {}
             },
             onStateChange: function (e) {
-              // 0 = ENDED -> verify if broadcast moved to a new videoId
-              if (e.data === 0) {
-                setTimeout(function () {
-                  window.location.reload();
-                }, 2500);
+              // 1 = PLAYING
+              if (e.data === 1) {
+                errorCount = 0;
+                stripCaptions(e.target);
+                if (!hasSyncedInitialLive) {
+                  hasSyncedInitialLive = true;
+                  syncToLiveEdge(e.target, true);
+                } else {
+                  syncToLiveEdge(e.target, false);
+                }
+                setPlayingVisible(true);
+                return;
               }
-              // 2 = PAUSED unexpectedly -> resume
+
+              // 3 = BUFFERING: keep visible if already playing so transient buffer doesn't blink
+              if (e.data === 3) {
+                return;
+              }
+
+              // Hide YouTube pause/end overlays immediately and force resume
+              setPlayingVisible(false);
+
+              // 2 = PAUSED -> immediately resume live playback
               if (e.data === 2) {
                 setTimeout(function () {
                   try {
+                    syncToLiveEdge(e.target, false);
                     e.target.playVideo();
                   } catch (err) {}
-                }, 800);
+                }, 150);
+                return;
+              }
+
+              // 0 = ENDED -> stream ended or rotated videoId
+              if (e.data === 0) {
+                setTimeout(function () {
+                  window.location.replace(window.location.href);
+                }, 1500);
               }
             },
             onError: function () {
+              setPlayingVisible(false);
               errorCount++;
               setTimeout(function () {
                 if (errorCount >= 2) {
-                  window.location.reload();
+                  window.location.replace(window.location.href);
                 } else {
                   try {
                     player.loadVideoById(VIDEO_ID);
                   } catch (err) {
-                    window.location.reload();
+                    window.location.replace(window.location.href);
                   }
                 }
-              }, 2500);
+              }, 1800);
             }
           }
         });
       };
 
-      // Background check every 60s in case channel rotated live videoId
+      // Watchdog every 5s: recover stalls & keep locked near the live edge
+      setInterval(function () {
+        if (!player || typeof player.getPlayerState !== 'function') return;
+        try {
+          var state = player.getPlayerState();
+          var cur = player.getCurrentTime ? player.getCurrentTime() : -1;
+
+          if (state === 1) {
+            stripCaptions(player);
+            syncToLiveEdge(player, false);
+            if (cur >= 0 && cur === lastCurrentTime) {
+              stallTicks++;
+              if (stallTicks >= 2) {
+                stallTicks = 0;
+                syncToLiveEdge(player, true);
+                player.playVideo();
+              }
+            } else {
+              stallTicks = 0;
+            }
+            lastCurrentTime = cur;
+          } else if (state === -1 || state === 2 || state === 5) {
+            player.playVideo();
+          }
+        } catch (e) {}
+      }, 5000);
+
+      // Verify channel live videoId every 45s in case broadcaster restarted stream
       setInterval(function () {
         fetch(CHECK_URL, { cache: 'no-store' })
           .then(function (r) { return r.json(); })
           .then(function (data) {
             if (!data.isLive || (data.videoId && data.videoId !== VIDEO_ID)) {
-              window.location.reload();
+              window.location.replace(window.location.href);
             }
           })
           .catch(function () {});
-      }, 60000);
+      }, 45000);
 
       var tag = document.createElement('script');
       tag.src = 'https://www.youtube.com/iframe_api';
+      tag.async = true;
       document.head.appendChild(tag);
     })();
   </script>
@@ -224,133 +336,169 @@ export function renderPlayerHtml(options: {
 </html>`;
   }
 
-  // Offline or Scheduled slate UI (auto-polls until live)
+  // Offline or Scheduled: full-bleed clean image + minimal modern bottom-right corner badge
   const scheduled = status.scheduled;
   const thumbHtml = scheduled?.thumbnailUrl
-    ? `<img class="bg-thumb" src="${escHtml(scheduled.thumbnailUrl)}" alt="" />`
+    ? `<img class="poster" src="${escHtml(scheduled.thumbnailUrl)}" alt="" />`
     : '';
-  const badgeText = status.status === 'scheduled' ? 'PRÓXIMA TRANSMISIÓN' : 'FUERA DE LÍNEA';
-  const titleText = escHtml(scheduled?.title || channel.name);
-  const subText = escHtml(
-    scheduled
-      ? [scheduled.countdownText, scheduled.scheduledText].filter(Boolean).join(' · ') ||
-          status.message
-      : status.message
-  );
+
+  const timeLine = scheduled
+    ? [scheduled.countdownText, scheduled.scheduledText].filter(Boolean).join(' · ')
+    : '';
+  const scheduledTs = scheduled?.scheduledTimestamp ?? 0;
+
+  const cornerHtml = scheduled
+    ? `<div class="corner-pill">
+        <div class="pill-row">
+          <span class="dot scheduled"></span>
+          <span class="pill-title">${escHtml(scheduled.title)}</span>
+        </div>
+        ${timeLine ? `<div class="pill-sub">${escHtml(timeLine)}</div>` : ''}
+      </div>`
+    : `<div class="corner-pill">
+        <div class="pill-row">
+          <span class="dot offline"></span>
+          <span class="pill-title">Sin transmisión en vivo</span>
+        </div>
+      </div>`;
 
   return `<!DOCTYPE html>
 <html lang="es">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <meta name="referrer" content="strict-origin-when-cross-origin" />
-  <title>${channelName}</title>
   <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
     html, body {
       width: 100%;
       height: 100%;
-      background: #09090b;
-      color: #fafafa;
+      background: #050507;
+      color: #f4f4f5;
       font-family: Inter, system-ui, -apple-system, sans-serif;
       overflow: hidden;
+      pointer-events: none;
+      touch-action: none;
     }
-    .wrap {
-      position: relative;
-      width: 100%;
-      height: 100%;
-      display: grid;
-      place-items: center;
-      padding: 24px;
+    .stage {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      background: #050507;
     }
-    .bg-thumb {
+    .poster {
       position: absolute;
       inset: 0;
       width: 100%;
       height: 100%;
       object-fit: cover;
-      opacity: 0.22;
-      filter: blur(18px) scale(1.08);
     }
-    .card {
-      position: relative;
-      z-index: 2;
-      max-width: 520px;
-      width: 100%;
-      background: rgba(17, 17, 21, 0.86);
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      border-radius: 16px;
-      padding: 28px;
-      text-align: center;
+    .vignette {
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(circle at bottom right, rgba(0, 0, 0, 0.72) 0%, rgba(0, 0, 0, 0.15) 55%, transparent 100%);
+    }
+    .corner-pill {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      z-index: 10;
+      max-width: min(300px, calc(100vw - 32px));
+      background: rgba(10, 10, 14, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 10px;
+      padding: 8px 12px;
       backdrop-filter: blur(12px);
-      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+      -webkit-backdrop-filter: blur(12px);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
     }
-    .badge {
-      display: inline-flex;
+    .pill-row {
+      display: flex;
       align-items: center;
-      gap: 8px;
-      font-size: 11px;
-      font-weight: 700;
-      letter-spacing: 0.08em;
-      padding: 5px 12px;
-      border-radius: 999px;
-      background: rgba(249, 115, 22, 0.16);
-      color: #fdba74;
-      border: 1px solid rgba(249, 115, 22, 0.35);
-      margin-bottom: 16px;
+      gap: 7px;
+      min-width: 0;
     }
-    .pulse {
-      width: 8px;
-      height: 8px;
+    .dot {
+      width: 6px;
+      height: 6px;
       border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .dot.scheduled {
       background: #f97316;
-      animation: pulse 1.6s infinite;
+      box-shadow: 0 0 8px rgba(249, 115, 22, 0.8);
+      animation: pulse 1.8s ease-in-out infinite;
+    }
+    .dot.offline {
+      background: #71717a;
     }
     @keyframes pulse {
-      0%, 100% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.4; transform: scale(0.8); }
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
     }
-    h1 {
-      font-size: 20px;
-      font-weight: 700;
-      margin-bottom: 8px;
-      line-height: 1.3;
-    }
-    p {
-      font-size: 14px;
-      color: #d4d4d8;
-      line-height: 1.5;
-    }
-    .hint {
-      margin-top: 16px;
+    .pill-title {
       font-size: 12px;
+      font-weight: 600;
+      color: #fafafa;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      letter-spacing: -0.01em;
+    }
+    .pill-sub {
+      margin-top: 2px;
+      padding-left: 13px;
+      font-size: 10.5px;
       color: #a1a1aa;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
   </style>
 </head>
-<body>
-  <div class="wrap">
+<body oncontextmenu="return false">
+  <div class="stage">
     ${thumbHtml}
-    <div class="card">
-      <div class="badge"><span class="pulse"></span> ${badgeText}</div>
-      <h1>${titleText}</h1>
-      <p>${subText}</p>
-      <div class="hint">La transmisión comenzará automáticamente en cuanto inicie el vivo.</div>
-    </div>
+    ${thumbHtml ? '<div class="vignette"></div>' : ''}
+    ${cornerHtml}
   </div>
   <script>
     (function () {
       var CHECK_URL = ${JSON.stringify(workerOrigin)} + '/player/' + ${JSON.stringify(slugEncoded)} + '?check=1';
-      setInterval(function () {
+      var SCHEDULED_TS = ${Number.isFinite(scheduledTs) ? scheduledTs : 0};
+
+      function nextDelayMs() {
+        if (SCHEDULED_TS > 0) {
+          var diffSec = SCHEDULED_TS - Math.floor(Date.now() / 1000);
+          if (diffSec <= 300 && diffSec >= -600) return 5000;
+        }
+        return 12000;
+      }
+
+      function poll() {
         fetch(CHECK_URL, { cache: 'no-store' })
           .then(function (r) { return r.json(); })
           .then(function (data) {
-            if (data.isLive) {
-              window.location.reload();
+            if (data && data.isLive) {
+              window.location.replace(window.location.href);
+              return;
             }
+            setTimeout(poll, nextDelayMs());
           })
-          .catch(function () {});
-      }, 20000);
+          .catch(function () {
+            setTimeout(poll, 12000);
+          });
+      }
+
+      setTimeout(poll, nextDelayMs());
     })();
   </script>
 </body>
