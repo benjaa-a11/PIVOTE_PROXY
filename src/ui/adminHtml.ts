@@ -712,11 +712,11 @@ export function renderAdminHtml(): string {
           <!-- Auto-generated Final Domain URL -->
           <div class="url-preview-box">
             <div class="url-preview-label">
-              <span>URL final generada automáticamente</span>
+              <span>URL MPD Libre (Sin ClearKeys)</span>
               <button id="copyPreviewUrlBtn" class="btn btn-sm" type="button">Copiar</button>
             </div>
             <div id="generatedUrlPreview" class="url-preview-value">
-              https://tu-dominio/proxy/canal/master.m3u8
+              https://tu-dominio/player/canal.mpd
             </div>
           </div>
 
@@ -750,17 +750,19 @@ export function renderAdminHtml(): string {
   <div id="playerModal" class="modal-overlay">
     <div class="modal-card">
       <div class="card-title">
-        <span id="modalChannelTitle">Vista previa</span>
+        <span id="modalChannelTitle">Vista previa MPD</span>
         <button id="closeModalBtn" class="btn btn-sm" type="button">Cerrar</button>
       </div>
       <p id="modalStreamUrl" class="channel-yt" style="font-family: var(--mono); margin-top: 4px;"></p>
-      <iframe id="cleanPlayerFrame" style="width:100%; height:400px; border:0; border-radius:10px; background:#000; margin-top:12px;" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>
-      <video id="hlsVideo" class="hidden" controls autoplay playsinline></video>
+      <div id="modalOfflineBox" class="test-result" style="margin-top: 12px;"></div>
+      <video id="dashVideo" controls autoplay playsinline></video>
+      <iframe id="cleanPlayerFrame" class="hidden" style="width:100%; height:400px; border:0; border-radius:10px; background:#000; margin-top:12px;" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>
     </div>
   </div>
 
   <div id="toast" class="toast"></div>
 
+  <script src="https://cdn.dashjs.org/latest/dash.all.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script>
   <script>
     const TOKEN_KEY = 'pivote_proxy_admin_token';
@@ -809,9 +811,14 @@ export function renderAdminHtml(): string {
       return originUrl + '/player/' + encodeURIComponent(clean);
     }
 
+    function buildMpdUrl(slug) {
+      const clean = slugify(slug) || 'canal';
+      return originUrl + '/player/' + encodeURIComponent(clean) + '.mpd';
+    }
+
     function updateUrlPreview() {
       const slug = $('channelSlug').value || $('channelName').value;
-      $('generatedUrlPreview').textContent = buildCleanPlayerUrl(slug);
+      $('generatedUrlPreview').textContent = buildMpdUrl(slug);
     }
 
     async function copyText(text) {
@@ -1031,41 +1038,75 @@ export function renderAdminHtml(): string {
       }
     });
 
-    let playerStallTimer = null;
+    let dashInstance = null;
 
-    function openPlayerModal(name, playerUrl) {
-      $('modalChannelTitle').textContent = 'En vivo · ' + name;
-      $('modalStreamUrl').textContent = playerUrl;
-      $('playerModal').classList.add('open');
-
+    function destroyActivePlayers() {
+      if (dashInstance) {
+        try { dashInstance.reset(); } catch {}
+        dashInstance = null;
+      }
       if (hlsInstance) {
-        hlsInstance.destroy();
+        try { hlsInstance.destroy(); } catch {}
         hlsInstance = null;
       }
-      if (playerStallTimer) {
-        clearInterval(playerStallTimer);
-        playerStallTimer = null;
-      }
-
       const frame = $('cleanPlayerFrame');
-      frame.src = playerUrl;
+      frame.removeAttribute('src');
+      frame.classList.add('hidden');
+      const video = $('dashVideo');
+      video.pause();
+      video.removeAttribute('src');
+      $('modalOfflineBox').className = 'test-result';
+      $('modalOfflineBox').innerHTML = '';
+    }
+
+    async function openPlayerModal(name, mpdUrl, embedUrl) {
+      destroyActivePlayers();
+      $('modalChannelTitle').textContent = 'MPD Libre · ' + name;
+      $('modalStreamUrl').textContent = mpdUrl;
+      $('playerModal').classList.add('open');
+
+      const video = $('dashVideo');
+      video.classList.remove('hidden');
+
+      try {
+        const probe = await fetch(mpdUrl, { method: 'GET', cache: 'no-store' });
+        if (probe.status === 503) {
+          const info = await probe.json().catch(() => ({}));
+          video.classList.add('hidden');
+          renderStatusResult($('modalOfflineBox'), info);
+          return;
+        }
+        if (!probe.ok) {
+          // Fallback to clean embed if datacenter extraction is restricted without cookies
+          video.classList.add('hidden');
+          const frame = $('cleanPlayerFrame');
+          frame.classList.remove('hidden');
+          frame.src = embedUrl;
+          $('modalStreamUrl').textContent = embedUrl + ' (Fallback Embed)';
+          return;
+        }
+      } catch {}
+
+      if (window.dashjs) {
+        dashInstance = window.dashjs.MediaPlayer().create();
+        dashInstance.updateSettings({
+          streaming: {
+            delay: { liveDelay: 10 },
+            buffer: { fastSwitchEnabled: true, stableBufferTime: 12, bufferTimeAtTopQuality: 20 },
+            retryIntervals: { MPD: 1500, MediaSegment: 1000, InitializationSegment: 1000 },
+            retryAttempts: { MPD: 30, MediaSegment: 10, InitializationSegment: 10 }
+          }
+        });
+        dashInstance.initialize(video, mpdUrl, true);
+      } else {
+        video.src = mpdUrl;
+        video.play().catch(() => {});
+      }
     }
 
     $('closeModalBtn').addEventListener('click', () => {
       $('playerModal').classList.remove('open');
-      const frame = $('cleanPlayerFrame');
-      frame.removeAttribute('src');
-      const video = $('hlsVideo');
-      video.pause();
-      video.removeAttribute('src');
-      if (hlsInstance) {
-        hlsInstance.destroy();
-        hlsInstance = null;
-      }
-      if (playerStallTimer) {
-        clearInterval(playerStallTimer);
-        playerStallTimer = null;
-      }
+      destroyActivePlayers();
     });
 
     function renderChannels() {
@@ -1087,8 +1128,8 @@ export function renderAdminHtml(): string {
 
       container.innerHTML = '';
       for (const ch of filtered) {
-        const finalUrl = buildCleanPlayerUrl(ch.slug);
-        const hlsUrl = buildFinalProxyUrl(ch.slug);
+        const mpdUrl = buildMpdUrl(ch.slug);
+        const embedUrl = buildCleanPlayerUrl(ch.slug);
         const item = document.createElement('div');
         item.className = 'channel-item';
 
@@ -1112,16 +1153,16 @@ export function renderAdminHtml(): string {
             </div>
             <div class="channel-actions">
               <button class="btn btn-sm" data-action="status">Ver estado</button>
-              <button class="btn btn-sm" data-action="play">Probar player</button>
+              <button class="btn btn-sm" data-action="play">Probar MPD</button>
               <button class="btn btn-sm" data-action="edit">Editar</button>
               <button class="btn btn-sm btn-danger" data-action="delete">Eliminar</button>
             </div>
           </div>
           <div class="channel-url-bar">
-            <code>\${escHtml(finalUrl)}</code>
+            <code>\${escHtml(mpdUrl)}</code>
             <div style="display:flex; gap:6px;">
-              <button class="btn btn-sm" data-action="copy">Copiar Player</button>
-              <button class="btn btn-sm" data-action="copy-hls">Copiar HLS</button>
+              <button class="btn btn-sm btn-primary" data-action="copy">Copiar MPD</button>
+              <button class="btn btn-sm" data-action="copy-embed">Copiar Embed</button>
             </div>
           </div>
           <div class="test-result" data-role="status-box" style="margin-top:0;"></div>
@@ -1144,9 +1185,9 @@ export function renderAdminHtml(): string {
           }
         });
 
-        item.querySelector('[data-action="copy"]').addEventListener('click', () => copyText(finalUrl));
-        item.querySelector('[data-action="copy-hls"]').addEventListener('click', () => copyText(hlsUrl));
-        item.querySelector('[data-action="play"]').addEventListener('click', () => openPlayerModal(ch.name, finalUrl));
+        item.querySelector('[data-action="copy"]').addEventListener('click', () => copyText(mpdUrl));
+        item.querySelector('[data-action="copy-embed"]').addEventListener('click', () => copyText(embedUrl));
+        item.querySelector('[data-action="play"]').addEventListener('click', () => openPlayerModal(ch.name, mpdUrl, embedUrl));
         item.querySelector('[data-action="edit"]').addEventListener('click', () => {
           $('editingId').value = ch.id;
           $('channelName').value = ch.name;

@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  rewriteDashMpdManifest,
+  verifyAndResolveDashTarget,
+} from '../src/services/dashProxy';
+import {
   isAllowedMediaUrl,
   isM3u8Url,
   rewriteM3u8Manifest,
@@ -216,6 +220,71 @@ describe('Clean /player/:channel HTML', () => {
     expect(html).toContain('¡NOS VEMOS EL LUNES!');
     expect(html).not.toContain('La transmisión comenzará automáticamente');
     expect(html).not.toContain('<button');
+  });
+});
+
+describe('MPEG-DASH (.mpd) Clear Proxy & Rewriter', () => {
+  it('rewrites Location, BaseURL, strips ContentProtection & AV1, and resolves relative sq/ segments', async () => {
+    const secret = 'dash-secret';
+    const workerOrigin = 'https://pivote-proxy.provip.workers.dev';
+    const manifestUrl = 'https://manifest.googlevideo.com/api/manifest/dash/id/123';
+    const rawMpd = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" minimumUpdatePeriod="PT5.000S" minBufferTime="PT1.500S">
+  <Location>https://manifest.googlevideo.com/api/manifest/dash/id/123/exp/999</Location>
+  <Period start="PT0.000S">
+    <AdaptationSet mimeType="video/mp4">
+      <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"/>
+      <Representation id="136" codecs="avc1.4d401f" width="1280" height="720" bandwidth="2500000">
+        <BaseURL>https://rr3---sn-abc.googlevideo.com/videoplayback?id=123&amp;itag=136/</BaseURL>
+        <SegmentList>
+          <Initialization sourceURL="sq/0"/>
+          <SegmentURL media="sq/105"/>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="398" codecs="av01.0.05M.08" width="1280" height="720" bandwidth="1800000">
+        <BaseURL>https://rr3---sn-abc.googlevideo.com/videoplayback/itag/398/</BaseURL>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4">
+      <Representation id="140" codecs="mp4a.40.2" bandwidth="128000">
+        <BaseURL>https://rr3---sn-abc.googlevideo.com/videoplayback/itag/140/</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+
+    const rewritten = await rewriteDashMpdManifest(
+      rawMpd,
+      manifestUrl,
+      workerOrigin,
+      secret,
+      'luzutv'
+    );
+
+    expect(rewritten).toContain('<Location>https://pivote-proxy.provip.workers.dev/player/luzutv.mpd</Location>');
+    expect(rewritten).toContain('suggestedPresentationDelay="PT10.0S"');
+    expect(rewritten).not.toContain('ContentProtection');
+    expect(rewritten).not.toContain('av01.0.05M.08');
+    expect(rewritten).toContain('avc1.4d401f');
+    expect(rewritten).toContain('mp4a.40.2');
+
+    const baseMatch = rewritten.match(/<BaseURL>([^<]+)<\/BaseURL>/);
+    expect(baseMatch).not.toBeNull();
+
+    // Simulate ExoPlayer resolving relative `sq/105` against the rewritten `<BaseURL>`
+    const resolvedSegClientUrl = new URL('sq/105', baseMatch![1]!).toString();
+    const segUrlObj = new URL(resolvedSegClientUrl);
+    const parts = segUrlObj.pathname.split('/').filter(Boolean); // ['dash', sig, b64, 'sq', '105']
+    expect(parts[0]).toBe('dash');
+
+    const sig = parts[1]!;
+    const b64 = parts[2]!;
+    const suffix = parts.slice(3).join('/');
+
+    const upstreamTarget = await verifyAndResolveDashTarget(sig, b64, suffix, '', secret);
+    expect(upstreamTarget).toBe('https://rr3---sn-abc.googlevideo.com/videoplayback?id=123&itag=136/sq/105');
   });
 });
 

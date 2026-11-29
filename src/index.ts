@@ -9,6 +9,11 @@ import {
   upsertChannel,
 } from './services/firestore';
 import {
+  proxyDashManifest,
+  proxyDashSegment,
+  verifyAndResolveDashTarget,
+} from './services/dashProxy';
+import {
   buildUpstreamHeaders,
   fetchWithHeaderTimeout,
   findMatchingVariantUrl,
@@ -47,6 +52,10 @@ function getChannelCacheKey(origin: string, identifier: string): string {
 
 function getStreamCacheKey(origin: string, identifier: string): string {
   return `${origin}/__cache/stream/${encodeURIComponent(normalizeSlug(identifier) || identifier)}`;
+}
+
+function getDashCacheKey(origin: string, identifier: string): string {
+  return `${origin}/__cache/dash/${encodeURIComponent(normalizeSlug(identifier) || identifier)}`;
 }
 
 interface CachedOfflineStatus {
@@ -130,14 +139,21 @@ async function resolveStreamWithCache(
   ctx: ExecutionContext,
   origin: string,
   channel: ChannelRecord,
-  forceRefresh = false
+  forceRefresh = false,
+  requireDash = false
 ): Promise<{ stream: ExtractedStream; cached: boolean }> {
-  const cacheKey = getStreamCacheKey(origin, channel.id);
+  const cacheKey = requireDash
+    ? getDashCacheKey(origin, channel.id)
+    : getStreamCacheKey(origin, channel.id);
   const offlineCacheKey = getOfflineCacheKey(origin, channel.id);
 
   if (!forceRefresh) {
     const cached = await getCachedJson<ExtractedStream>(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
+    if (
+      cached &&
+      cached.expiresAt > Date.now() &&
+      (requireDash ? Boolean(cached.dashManifestUrl) : Boolean(cached.hlsManifestUrl))
+    ) {
       return { stream: cached, cached: true };
     }
 
@@ -157,7 +173,7 @@ async function resolveStreamWithCache(
   }
 
   try {
-    const stream = await extractYouTubeLiveStream(channel.youtubeUrl, env);
+    const stream = await extractYouTubeLiveStream(channel.youtubeUrl, env, { requireDash });
     const configuredTtl = Number(env.STREAM_CACHE_TTL_SECONDS ?? '180');
     const remainingSec = Math.max(30, Math.floor((stream.expiresAt - Date.now()) / 1000));
     const ttl = Math.min(configuredTtl, remainingSec);
@@ -209,10 +225,13 @@ app.get('/', (c) => {
     status: 'ok',
     endpoints: {
       admin: '/admin',
+      mpd: '/player/:channel.mpd',
       player: '/player/:channel',
       watch: '/watch/:channel',
       proxy: '/proxy/:channel',
+      proxyMpd: '/proxy/:channel/manifest.mpd',
       proxyM3u8: '/proxy/:channel/master.m3u8',
+      dashSegment: '/dash/:sig/:b64/*',
       hlsSegment: '/hls?u=...&s=...',
       channels: '/api/channels',
       health: '/health',
@@ -312,8 +331,11 @@ async function handleChannelProxy(c: {
           isLive: stream.isLive,
           extractor: stream.extractor,
           cached,
+          mpdUrl: `${origin}/player/${encodeURIComponent(channel.slug)}.mpd`,
+          playerUrl: `${origin}/player/${encodeURIComponent(channel.slug)}`,
           proxyUrl: `${origin}/proxy/${encodeURIComponent(channel.slug)}/master.m3u8`,
           hlsManifestUrl: stream.hlsManifestUrl,
+          dashManifestUrl: stream.dashManifestUrl,
         },
         upcoming: [],
       });
@@ -445,6 +467,125 @@ app.get('/slate.ts', (c) => {
 app.get('/proxy/:channel', (c) => handleChannelProxy(c));
 app.get('/proxy/:channel/master.m3u8', (c) => handleChannelProxy(c));
 
+async function handleChannelMpd(c: {
+  req: { param: (name: string) => string; query: (name: string) => string | undefined; url: string };
+  env: Env;
+  executionCtx: ExecutionContext;
+  json: (data: unknown, status?: number) => Response;
+}): Promise<Response> {
+  const rawChannel = c.req.param('channel');
+  const channelId = rawChannel.replace(/\.(mpd|xml)$/i, '').trim();
+  if (!channelId) {
+    return c.json({ error: 'Channel identifier is required' }, 400);
+  }
+
+  const origin = new URL(c.req.url).origin;
+  const forceRefresh = c.req.query('refresh') === '1';
+
+  const channel = await resolveChannelWithCache(c.env, c.executionCtx, origin, channelId);
+  if (!channel) {
+    return c.json({ error: 'Channel not found', channel: channelId }, 404);
+  }
+  if (!channel.active) {
+    return c.json({ error: 'Channel is disabled', channel: channel.id }, 403);
+  }
+
+  let stream: ExtractedStream;
+  let cached = false;
+
+  try {
+    const resolved = await resolveStreamWithCache(
+      c.env,
+      c.executionCtx,
+      origin,
+      channel,
+      forceRefresh,
+      true
+    );
+    stream = resolved.stream;
+    cached = resolved.cached;
+  } catch (err) {
+    if (
+      err instanceof YouTubeExtractionError &&
+      (err.code === 'CHANNEL_OFFLINE' || err.code === 'CHANNEL_SCHEDULED')
+    ) {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Expose-Headers':
+          'X-Pivote-Status, X-Pivote-Message, X-Pivote-Title, X-Pivote-Scheduled-Text, X-Pivote-Thumbnail',
+        'X-Pivote-Status': err.details?.status ?? 'offline',
+        'X-Pivote-Message': encodeURIComponent(err.message),
+      };
+      if (err.details?.scheduled) {
+        headers['X-Pivote-Title'] = encodeURIComponent(err.details.scheduled.title);
+        if (err.details.scheduled.scheduledText) {
+          headers['X-Pivote-Scheduled-Text'] = encodeURIComponent(
+            err.details.scheduled.scheduledText
+          );
+        }
+        if (err.details.scheduled.thumbnailUrl) {
+          headers['X-Pivote-Thumbnail'] = err.details.scheduled.thumbnailUrl;
+        }
+      }
+      return new Response(
+        JSON.stringify({
+          status: err.details?.status ?? 'offline',
+          isLive: false,
+          code: err.code,
+          message: err.message,
+          scheduled: err.details?.scheduled ?? null,
+          upcoming: err.details?.upcoming ?? [],
+        }),
+        { status: 503, headers }
+      );
+    }
+    throw err;
+  }
+
+  if (!stream.dashManifestUrl) {
+    return c.json({ error: 'DASH manifest not available for this broadcast' }, 502);
+  }
+
+  let response = await proxyDashManifest(
+    stream.dashManifestUrl,
+    origin,
+    c.env,
+    channel.slug
+  );
+
+  // Auto-renew expired DASH manifest URL if cached token returned 403/404/410
+  if (cached && (response.status === 403 || response.status === 404 || response.status === 410)) {
+    logger.warn('Cached DASH manifest expired, renewing extraction', {
+      channelId: channel.id,
+      status: response.status,
+    });
+    deleteCached(c.executionCtx, getDashCacheKey(origin, channel.id));
+    const refreshed = await resolveStreamWithCache(
+      c.env,
+      c.executionCtx,
+      origin,
+      channel,
+      true,
+      true
+    );
+    if (refreshed.stream.dashManifestUrl) {
+      response = await proxyDashManifest(
+        refreshed.stream.dashManifestUrl,
+        origin,
+        c.env,
+        channel.slug
+      );
+    }
+  }
+
+  return response;
+}
+
+app.get('/proxy/:channel/manifest.mpd', (c) => handleChannelMpd(c));
+app.get('/mpd/:channel', (c) => handleChannelMpd(c));
+
 async function handleCleanPlayer(c: {
   req: { param: (name: string) => string; query: (name: string) => string | undefined; url: string };
   env: Env;
@@ -452,6 +593,9 @@ async function handleCleanPlayer(c: {
   json: (data: unknown, status?: number) => Response;
 }): Promise<Response> {
   const rawChannel = c.req.param('channel');
+  if (/\.mpd$/i.test(rawChannel) || c.req.query('format') === 'mpd') {
+    return handleChannelMpd(c);
+  }
   const channelId = rawChannel.replace(/\.html$/i, '').trim();
   if (!channelId) {
     return c.json({ error: 'Channel identifier is required' }, 400);
@@ -502,6 +646,41 @@ async function handleCleanPlayer(c: {
 
 app.get('/player/:channel', (c) => handleCleanPlayer(c));
 app.get('/watch/:channel', (c) => handleCleanPlayer(c));
+
+/**
+ * MPEG-DASH (.mpd) fMP4 initialization & media segment proxy endpoint.
+ */
+async function handleDashSegmentRoute(c: {
+  req: { param: (name: string) => string; url: string; raw: Request };
+  env: Env;
+  executionCtx: ExecutionContext;
+  json: (data: unknown, status?: number) => Response;
+}): Promise<Response> {
+  const sig = c.req.param('sig');
+  const b64 = c.req.param('b64');
+  const parsedUrl = new URL(c.req.url);
+  const prefix = `/dash/${sig}/${b64}`;
+  const suffixPath = parsedUrl.pathname.startsWith(prefix)
+    ? parsedUrl.pathname.slice(prefix.length)
+    : '';
+
+  const targetUrl = await verifyAndResolveDashTarget(
+    sig,
+    b64,
+    suffixPath,
+    parsedUrl.search,
+    c.env.PROXY_SIGNING_SECRET
+  );
+
+  if (!targetUrl) {
+    return c.json({ error: 'Invalid or unauthorized DASH segment target' }, 403);
+  }
+
+  return proxyDashSegment(c.req.raw, targetUrl, c.executionCtx);
+}
+
+app.on(['GET', 'HEAD'], '/dash/:sig/:b64', (c) => handleDashSegmentRoute(c));
+app.on(['GET', 'HEAD'], '/dash/:sig/:b64/*', (c) => handleDashSegmentRoute(c));
 
 /**
  * HLS segment and sub-playlist proxy endpoint.
@@ -612,6 +791,8 @@ app.get('/api/channels', async (c) => {
     count: channels.length,
     channels: channels.map((ch) => ({
       ...ch,
+      mpdUrl: `${origin}/player/${encodeURIComponent(ch.slug)}.mpd`,
+      clearKeys: null,
       playerUrl: `${origin}/player/${encodeURIComponent(ch.slug)}`,
       proxyUrl: `${origin}/proxy/${encodeURIComponent(ch.slug)}/master.m3u8`,
     })),
@@ -628,6 +809,8 @@ app.get('/api/channels/:id', async (c) => {
   const origin = new URL(c.req.url).origin;
   return c.json({
     ...channel,
+    mpdUrl: `${origin}/player/${encodeURIComponent(channel.slug)}.mpd`,
+    clearKeys: null,
     playerUrl: `${origin}/player/${encodeURIComponent(channel.slug)}`,
     proxyUrl: `${origin}/proxy/${encodeURIComponent(channel.slug)}/master.m3u8`,
   });
@@ -647,12 +830,15 @@ app.post('/api/channels', async (c) => {
   const origin = new URL(c.req.url).origin;
   deleteCached(c.executionCtx, getChannelCacheKey(origin, saved.id));
   deleteCached(c.executionCtx, getStreamCacheKey(origin, saved.id));
+  deleteCached(c.executionCtx, getDashCacheKey(origin, saved.id));
   deleteCached(c.executionCtx, getOfflineCacheKey(origin, saved.id));
   deleteCached(c.executionCtx, getEmbedCacheKey(origin, saved.id));
 
   return c.json(
     {
       ...saved,
+      mpdUrl: `${origin}/player/${encodeURIComponent(saved.slug)}.mpd`,
+      clearKeys: null,
       playerUrl: `${origin}/player/${encodeURIComponent(saved.slug)}`,
       proxyUrl: `${origin}/proxy/${encodeURIComponent(saved.slug)}/master.m3u8`,
     },
@@ -675,11 +861,14 @@ app.put('/api/channels/:id', async (c) => {
   const origin = new URL(c.req.url).origin;
   deleteCached(c.executionCtx, getChannelCacheKey(origin, id));
   deleteCached(c.executionCtx, getStreamCacheKey(origin, id));
+  deleteCached(c.executionCtx, getDashCacheKey(origin, id));
   deleteCached(c.executionCtx, getOfflineCacheKey(origin, id));
   deleteCached(c.executionCtx, getEmbedCacheKey(origin, id));
 
   return c.json({
     ...saved,
+    mpdUrl: `${origin}/player/${encodeURIComponent(saved.slug)}.mpd`,
+    clearKeys: null,
     playerUrl: `${origin}/player/${encodeURIComponent(saved.slug)}`,
     proxyUrl: `${origin}/proxy/${encodeURIComponent(saved.slug)}/master.m3u8`,
   });
@@ -696,6 +885,7 @@ app.delete('/api/channels/:id', async (c) => {
   const origin = new URL(c.req.url).origin;
   deleteCached(c.executionCtx, getChannelCacheKey(origin, id));
   deleteCached(c.executionCtx, getStreamCacheKey(origin, id));
+  deleteCached(c.executionCtx, getDashCacheKey(origin, id));
   deleteCached(c.executionCtx, getOfflineCacheKey(origin, id));
   deleteCached(c.executionCtx, getEmbedCacheKey(origin, id));
 

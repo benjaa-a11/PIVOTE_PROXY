@@ -39,6 +39,7 @@ export interface UpsertChannelInput {
 export interface ExtractedStream {
   videoId: string;
   hlsManifestUrl: string;
+  dashManifestUrl?: string;
   title?: string;
   author?: string;
   isLive: boolean;

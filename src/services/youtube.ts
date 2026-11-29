@@ -58,6 +58,7 @@ interface PlayerResponse {
   };
   streamingData?: {
     hlsManifestUrl?: string;
+    dashManifestUrl?: string;
     expiresInSeconds?: string;
   };
 }
@@ -387,10 +388,14 @@ async function queryInnertubePlayer(
 function buildExtractedStream(
   player: PlayerResponse,
   fallbackVideoId: string,
-  extractor: string
+  extractor: string,
+  requireDash = false
 ): ExtractedStream | null {
   const hlsUrl = player.streamingData?.hlsManifestUrl;
-  if (!hlsUrl) return null;
+  const dashUrl = player.streamingData?.dashManifestUrl;
+
+  if (requireDash && !dashUrl) return null;
+  if (!hlsUrl && !dashUrl) return null;
 
   const expiresInSec = Number(player.streamingData?.expiresInSeconds ?? '1800');
   const now = Date.now();
@@ -398,7 +403,8 @@ function buildExtractedStream(
 
   return {
     videoId: player.videoDetails?.videoId ?? fallbackVideoId,
-    hlsManifestUrl: hlsUrl,
+    hlsManifestUrl: hlsUrl ?? '',
+    dashManifestUrl: dashUrl,
     title: player.videoDetails?.title,
     author: player.videoDetails?.author,
     isLive: Boolean(player.videoDetails?.isLive ?? player.videoDetails?.isLiveContent ?? true),
@@ -629,9 +635,15 @@ async function throwOfflineOrScheduled(
  * Resolves a YouTube live channel URL (e.g., https://www.youtube.com/@luzutv/live)
  * or watch URL into an active HLS manifest URL using a multi-client fallback chain.
  */
-export async function extractYouTubeLiveStream(youtubeUrl: string, env?: Env): Promise<ExtractedStream> {
-  const targetUrl = validateAndNormalizeYoutubeUrl(youtubeUrl);
-  let videoId = extractDirectVideoId(targetUrl);
+export async function extractYouTubeLiveStream(
+  youtubeUrl: string,
+  env?: Env,
+  options?: { requireDash?: boolean }
+): Promise<ExtractedStream> {
+  const requireDash = Boolean(options?.requireDash);
+  const rawTargetUrl = validateAndNormalizeYoutubeUrl(youtubeUrl);
+  let videoId = extractDirectVideoId(rawTargetUrl);
+  const targetUrl = normalizeLiveChannelUrl(rawTargetUrl, videoId);
   let htmlPlayer: PlayerResponse | null = null;
   let lastPlayer: PlayerResponse | null = null;
   let visitorData: string | undefined;
@@ -659,14 +671,16 @@ export async function extractYouTubeLiveStream(youtubeUrl: string, env?: Env): P
     }
 
     const html = await pageRes.text();
-    videoId = extractCanonicalVideoId(html, pageRes.url);
     visitorData = extractVisitorData(html);
     htmlPlayer = parsePlayerResponseFromHtml(html);
     lastPlayer = htmlPlayer;
+    videoId =
+      extractActiveLiveVideoIdFromHtml(html, pageRes.url) ??
+      extractCanonicalVideoId(html, pageRes.url);
 
     if (htmlPlayer) {
       const status = htmlPlayer.playabilityStatus?.status;
-      if (status === 'LIVE_STREAM_OFFLINE') {
+      if (status === 'LIVE_STREAM_OFFLINE' || htmlPlayer.videoDetails?.isUpcoming) {
         await throwOfflineOrScheduled(targetUrl, cookieHeader, htmlPlayer, videoId ?? undefined);
       }
     }
@@ -706,22 +720,35 @@ export async function extractYouTubeLiveStream(youtubeUrl: string, env?: Env): P
   let lastStatus: string | undefined;
   let lastReason: string | undefined;
 
-  for (const profile of INNERTUBE_PROFILES) {
+  const orderedProfiles = requireDash
+    ? [
+        ...INNERTUBE_PROFILES.filter((p) => p.name === 'ANDROID_VR'),
+        ...INNERTUBE_PROFILES.filter((p) => p.name !== 'ANDROID_VR' && p.name !== 'IOS'),
+      ]
+    : INNERTUBE_PROFILES;
+
+  for (const profile of orderedProfiles) {
     try {
       const player = await queryInnertubePlayer(videoId, profile, visitorData, env);
       if (!player) continue;
       lastPlayer = player;
 
-      const extracted = buildExtractedStream(player, videoId, `innertube:${profile.name}`);
-      if (extracted) {
+      const extracted = buildExtractedStream(
+        player,
+        videoId,
+        `innertube:${profile.name}`,
+        requireDash
+      );
+      if (extracted && (requireDash ? Boolean(extracted.dashManifestUrl) : Boolean(extracted.hlsManifestUrl))) {
         return extracted;
       }
 
       lastStatus = player.playabilityStatus?.status;
       lastReason = player.playabilityStatus?.reason;
-      logger.warn('Innertube profile did not return hlsManifestUrl', {
+      logger.warn('Innertube profile did not return requested manifest', {
         profile: profile.name,
         videoId,
+        requireDash,
         status: lastStatus,
         reason: lastReason,
       });
@@ -741,8 +768,13 @@ export async function extractYouTubeLiveStream(youtubeUrl: string, env?: Env): P
 
   // Step 3: Fallback to HTML ytInitialPlayerResponse, then /embed/ and /watch?v= HTML pages
   if (htmlPlayer) {
-    const fromHtml = buildExtractedStream(htmlPlayer, videoId, 'html:ytInitialPlayerResponse');
-    if (fromHtml) {
+    const fromHtml = buildExtractedStream(
+      htmlPlayer,
+      videoId,
+      'html:ytInitialPlayerResponse',
+      requireDash
+    );
+    if (fromHtml && (requireDash ? Boolean(fromHtml.dashManifestUrl) : Boolean(fromHtml.hlsManifestUrl))) {
       return fromHtml;
     }
   }
@@ -767,8 +799,10 @@ export async function extractYouTubeLiveStream(youtubeUrl: string, env?: Env): P
       const fbPlayer = parsePlayerResponseFromHtml(html);
       if (fbPlayer) {
         lastPlayer = fbPlayer;
-        const extracted = buildExtractedStream(fbPlayer, videoId, fb.name);
-        if (extracted) return extracted;
+        const extracted = buildExtractedStream(fbPlayer, videoId, fb.name, requireDash);
+        if (extracted && (requireDash ? Boolean(extracted.dashManifestUrl) : Boolean(extracted.hlsManifestUrl))) {
+          return extracted;
+        }
         lastStatus = fbPlayer.playabilityStatus?.status ?? lastStatus;
         lastReason = fbPlayer.playabilityStatus?.reason ?? lastReason;
 

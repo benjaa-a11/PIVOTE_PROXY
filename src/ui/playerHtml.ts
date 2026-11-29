@@ -130,13 +130,10 @@ export function renderPlayerHtml(options: {
         } catch (e) {}
       }
 
-      function syncToLiveEdge(target, force) {
+      function syncToLiveEdge(target) {
         try {
-          if (!target || typeof target.getDuration !== 'function') return;
-          var dur = target.getDuration();
-          var cur = target.getCurrentTime();
-          if (dur > 0 && (force || (dur - cur > 18))) {
-            target.seekTo(dur, true);
+          if (target && typeof target.playVideo === 'function') {
+            target.playVideo();
           }
         } catch (e) {}
       }
@@ -242,13 +239,8 @@ export function renderPlayerHtml(options: {
               // 1 = PLAYING
               if (e.data === 1) {
                 errorCount = 0;
+                offlineStrikes = 0;
                 stripCaptions(e.target);
-                if (!hasSyncedInitialLive) {
-                  hasSyncedInitialLive = true;
-                  syncToLiveEdge(e.target, true);
-                } else {
-                  syncToLiveEdge(e.target, false);
-                }
                 setPlayingVisible(true);
                 return;
               }
@@ -258,85 +250,75 @@ export function renderPlayerHtml(options: {
                 return;
               }
 
-              // Hide YouTube pause/end overlays immediately and force resume
-              setPlayingVisible(false);
-
-              // 2 = PAUSED -> immediately resume live playback
+              // 2 = PAUSED -> resume immediately without reloading page
               if (e.data === 2) {
+                setPlayingVisible(false);
                 setTimeout(function () {
-                  try {
-                    syncToLiveEdge(e.target, false);
-                    e.target.playVideo();
-                  } catch (err) {}
-                }, 150);
+                  try { e.target.playVideo(); } catch (err) {}
+                }, 200);
                 return;
               }
 
-              // 0 = ENDED -> stream ended or rotated videoId
+              // 0 = ENDED -> try resuming first; only reload if truly ended
               if (e.data === 0) {
+                setPlayingVisible(false);
                 setTimeout(function () {
-                  window.location.replace(window.location.href);
-                }, 1500);
+                  try { e.target.playVideo(); } catch (err) {}
+                }, 500);
               }
             },
             onError: function () {
               setPlayingVisible(false);
               errorCount++;
               setTimeout(function () {
-                if (errorCount >= 2) {
-                  window.location.replace(window.location.href);
-                } else {
+                if (errorCount <= 3) {
                   try {
                     player.loadVideoById(VIDEO_ID);
-                  } catch (err) {
-                    window.location.replace(window.location.href);
-                  }
+                  } catch (err) {}
                 }
-              }, 1800);
+              }, 2500);
             }
           }
         });
       };
 
-      // Watchdog every 5s: recover stalls & keep locked near the live edge
+      var offlineStrikes = 0;
+
+      // Gentle watchdog every 6s: keep captions off and recover if paused
       setInterval(function () {
         if (!player || typeof player.getPlayerState !== 'function') return;
         try {
           var state = player.getPlayerState();
-          var cur = player.getCurrentTime ? player.getCurrentTime() : -1;
-
           if (state === 1) {
             setPlayingVisible(true);
             stripCaptions(player);
-            syncToLiveEdge(player, false);
-            if (cur >= 0 && cur === lastCurrentTime) {
-              stallTicks++;
-              if (stallTicks >= 2) {
-                stallTicks = 0;
-                syncToLiveEdge(player, true);
-                player.playVideo();
-              }
-            } else {
-              stallTicks = 0;
-            }
-            lastCurrentTime = cur;
-          } else if (state === -1 || state === 2 || state === 5) {
+          } else if (state === 2 || state === 5) {
             player.playVideo();
           }
         } catch (e) {}
-      }, 5000);
+      }, 6000);
 
-      // Verify channel live videoId every 45s in case broadcaster restarted stream
+      // Background check every 90s: only reload if channel explicitly switched to a DIFFERENT live videoId
       setInterval(function () {
         fetch(CHECK_URL, { cache: 'no-store' })
           .then(function (r) { return r.json(); })
           .then(function (data) {
-            if (!data.isLive || (data.videoId && data.videoId !== VIDEO_ID)) {
+            if (data && data.isLive && data.videoId && data.videoId !== VIDEO_ID) {
               window.location.replace(window.location.href);
+              return;
+            }
+            var st = player && player.getPlayerState ? player.getPlayerState() : 1;
+            if (data && data.isLive === false && st !== 1 && st !== 3) {
+              offlineStrikes++;
+              if (offlineStrikes >= 2) {
+                window.location.replace(window.location.href);
+              }
+            } else {
+              offlineStrikes = 0;
             }
           })
           .catch(function () {});
-      }, 45000);
+      }, 90000);
 
       var tag = document.createElement('script');
       tag.src = 'https://www.youtube.com/iframe_api';
