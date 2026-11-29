@@ -98,6 +98,65 @@ function computeLiveStartOffset(lines: string[]): number | null {
 }
 
 /**
+ * Filters a master M3U8 playlist to remove audio-only #EXT-X-STREAM-INF variants
+ * (when video variants exist) and incompatible video codecs (like av01/hvc1/vp09)
+ * when H.264 (avc1) variants are available, preventing "audio-only / black screen" playback.
+ */
+function sanitizeMasterManifestLines(lines: string[]): string[] {
+  const hasStreamInf = lines.some((l) => l.trim().startsWith('#EXT-X-STREAM-INF:'));
+  if (!hasStreamInf) return lines;
+
+  // Check if at least one H.264 (avc1) video variant exists
+  const hasAvc1 = lines.some((l) => {
+    const t = l.trim();
+    return t.startsWith('#EXT-X-STREAM-INF:') && /avc1/i.test(t) && /RESOLUTION=/i.test(t);
+  });
+
+  const out: string[] = [];
+  let skipNextUri = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const trimmed = line.trim();
+
+    if (skipNextUri) {
+      // Skip the URI line paired with a filtered #EXT-X-STREAM-INF
+      if (trimmed && !trimmed.startsWith('#')) {
+        skipNextUri = false;
+        continue;
+      }
+      if (!trimmed) continue;
+      skipNextUri = false;
+    }
+
+    if (trimmed.startsWith('#EXT-X-STREAM-INF:')) {
+      const hasResolution = /RESOLUTION=/i.test(trimmed);
+      const codecsMatch = trimmed.match(/CODECS="([^"]+)"/i);
+      const codecs = codecsMatch?.[1] ?? '';
+      const hasVideoCodec = /(avc1|hvc1|hev1|vp0?9|av01)/i.test(codecs);
+
+      // Drop audio-only stream-inf entries (no resolution and no video codec)
+      if (!hasResolution && !hasVideoCodec) {
+        skipNextUri = true;
+        continue;
+      }
+
+      // If H.264 (avc1) is available, drop codecs that commonly cause black-screen audio-only playback
+      if (hasAvc1 && codecs && !/avc1/i.test(codecs)) {
+        skipNextUri = true;
+        continue;
+      }
+    }
+
+    out.push(line);
+  }
+
+  // Safety fallback: if filtering removed everything, return original lines
+  const remainingStreamInf = out.some((l) => l.trim().startsWith('#EXT-X-STREAM-INF:'));
+  return remainingStreamInf ? out : lines;
+}
+
+/**
  * Rewrites every playlist, media segment, init map, and encryption key URI inside an M3U8 manifest
  * so all downstream requests route through the Worker and avoid GoogleVideo IP-lock 403 errors.
  */
@@ -109,7 +168,8 @@ export async function rewriteM3u8Manifest(
   channelSlug?: string
 ): Promise<string> {
   const secretKey = secret ? await importHmacKey(secret) : null;
-  const lines = manifestText.split(/\r?\n/);
+  const rawLines = manifestText.split(/\r?\n/);
+  const lines = sanitizeMasterManifestLines(rawLines);
   const liveStartOffset = computeLiveStartOffset(lines);
 
   const rewrittenLines = await Promise.all(
@@ -158,9 +218,23 @@ export async function rewriteM3u8Manifest(
 export function isM3u8Url(targetUrl: string, contentType: string | null = null): boolean {
   const ct = (contentType || '').toLowerCase();
   if (ct.includes('mpegurl') || ct.includes('m3u8')) return true;
+  if (
+    ct.startsWith('video/') ||
+    ct.startsWith('audio/') ||
+    ct.includes('mp2t') ||
+    ct.includes('mp4') ||
+    ct.includes('octet-stream')
+  ) {
+    return false;
+  }
   try {
     const path = new URL(targetUrl).pathname.toLowerCase();
-    return path.endsWith('.m3u8') || path.includes('/hls_playlist/') || path.includes('/hls_variant/');
+    if (path.endsWith('.m3u8')) return true;
+    // YouTube segment URLs can also live under /hls_playlist/.../sq/<num>/...
+    if (path.includes('/sq/') || path.includes('/initplayback') || path.includes('/videoplayback')) {
+      return false;
+    }
+    return path.includes('/hls_playlist/') || path.includes('/hls_variant/');
   } catch {
     return false;
   }
@@ -258,7 +332,8 @@ export function findMatchingVariantUrl(
   failedVariantUrl: string
 ): string | null {
   const failedItag = extractItag(failedVariantUrl);
-  const candidates: string[] = [];
+  const streamCandidates: string[] = [];
+  const mediaCandidates: string[] = [];
 
   for (const rawLine of masterManifestText.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
@@ -269,17 +344,17 @@ export function findMatchingVariantUrl(
       if (uriMatch?.[1]) {
         const abs = new URL(uriMatch[1], masterUrl).toString();
         if (failedItag && extractItag(abs) === failedItag) return abs;
-        candidates.push(abs);
+        mediaCandidates.push(abs);
       }
       continue;
     }
 
     const abs = new URL(trimmed, masterUrl).toString();
     if (failedItag && extractItag(abs) === failedItag) return abs;
-    candidates.push(abs);
+    streamCandidates.push(abs);
   }
 
-  return candidates[0] ?? null;
+  return streamCandidates[0] ?? mediaCandidates[0] ?? null;
 }
 
 /**

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   isAllowedMediaUrl,
+  isM3u8Url,
   rewriteM3u8Manifest,
   verifyAndDecodeHlsTarget,
 } from '../src/services/hlsProxy';
@@ -82,6 +83,45 @@ describe('HLS Proxy security & M3U8 rewriting', () => {
       secret
     );
     expect(tampered).toBeNull();
+  });
+
+  it('never treats video/mp2t or /sq/ segments as M3U8 playlists', () => {
+    expect(
+      isM3u8Url(
+        'https://manifest.googlevideo.com/api/manifest/hls_playlist/id/1/sq/42/goap/1',
+        'video/mp2t'
+      )
+    ).toBe(false);
+    expect(
+      isM3u8Url('https://manifest.googlevideo.com/api/manifest/hls_playlist/id/1/sq/42', null)
+    ).toBe(false);
+    expect(
+      isM3u8Url(
+        'https://manifest.googlevideo.com/api/manifest/hls_playlist/id/1/file/index.m3u8',
+        'application/vnd.apple.mpegurl'
+      )
+    ).toBe(true);
+  });
+
+  it('filters audio-only and non-H264 variants when avc1 video variants exist', async () => {
+    const master = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="mp4a.40.2"',
+      'https://manifest.googlevideo.com/audio_only.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080,CODECS="av01.0.08M.08,mp4a.40.2"',
+      'https://manifest.googlevideo.com/1080p_av1.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"',
+      'https://manifest.googlevideo.com/720p_h264.m3u8',
+    ].join('\n');
+
+    const rewritten = await rewriteM3u8Manifest(
+      master,
+      'https://manifest.googlevideo.com/master.m3u8',
+      'https://midominio.dev'
+    );
+    expect(rewritten).not.toContain('mp4a.40.2"\n');
+    expect(rewritten).not.toContain('av01.0.08M.08');
+    expect(rewritten).toContain('avc1.4d401f');
   });
 });
 
